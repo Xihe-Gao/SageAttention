@@ -1,6 +1,7 @@
 #include "attn_cuda_sm89.h"
 #include "qk_int_sv_f8_cuda_sm89.cuh"
-torch::Tensor qk_int8_sv_f8_accum_f32_fuse_v_scale_fuse_v_mean_attn(torch::Tensor query,
+template <DataType DTypeQK>
+static torch::Tensor qk_sv_f8_accum_f32_fuse_v_scale_fuse_v_mean_attn_impl(torch::Tensor query,
                     torch::Tensor key,
                     torch::Tensor value,
                     torch::Tensor output,
@@ -32,10 +33,14 @@ torch::Tensor qk_int8_sv_f8_accum_f32_fuse_v_scale_fuse_v_mean_attn(torch::Tenso
   CHECK_CONTIGUOUS(value_scale);
   CHECK_CONTIGUOUS(value_mean);
 
-  CHECK_DTYPE(query, torch::kInt8);
-  CHECK_DTYPE(key, torch::kInt8);
-  // TODO: how to check fp8 data type?
-  // CHECK_DTYPE(value, torch::kHalf);
+  if constexpr (DTypeQK == DataType::kInt8) {
+    CHECK_DTYPE(query, torch::kInt8);
+    CHECK_DTYPE(key, torch::kInt8);
+  } else {
+    CHECK_DTYPE(query, at::ScalarType::Float8_e4m3fn);
+    CHECK_DTYPE(key, at::ScalarType::Float8_e4m3fn);
+  }
+  CHECK_DTYPE(value, at::ScalarType::Float8_e4m3fn);
   CHECK_DTYPE(query_scale, torch::kFloat32);
   CHECK_DTYPE(key_scale, torch::kFloat32);
   CHECK_DTYPE(value_scale, torch::kFloat32);
@@ -156,7 +161,7 @@ torch::Tensor qk_int8_sv_f8_accum_f32_fuse_v_scale_fuse_v_mean_attn(torch::Tenso
             //                                     smem_Q                                     smem_K                            smem_V                     smem_O
             size_t smem_max = std::max(CTA_Q * HEAD_DIM * sizeof(int8_t) + CTA_K * HEAD_DIM * sizeof(int8_t) + CTA_K * HEAD_DIM * sizeof(int8_t), CTA_Q * HEAD_DIM * sizeof(half));
             
-            auto kernel_func = qk_int_sv_f8_attn_kernel<CTA_Q, CTA_K, WARP_Q, WARP_K, HEAD_DIM, DataType::kInt8, static_cast<QuantGranularity>(QK_QUANT_GRAN), static_cast<QuantGranularity>(QK_QUANT_GRAN),
+            auto kernel_func = qk_int_sv_f8_attn_kernel<CTA_Q, CTA_K, WARP_Q, WARP_K, HEAD_DIM, DTypeQK, static_cast<QuantGranularity>(QK_QUANT_GRAN), static_cast<QuantGranularity>(QK_QUANT_GRAN),
                                                         float, false, DTypeOut, ComputeUnit::kCudaCore, mask_mode, RETURN_LSE, true, true, false>;
 
             cudaFuncSetAttribute(kernel_func, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_max);
@@ -165,8 +170,8 @@ torch::Tensor qk_int8_sv_f8_accum_f32_fuse_v_scale_fuse_v_mean_attn(torch::Tenso
             dim3 block(32, (CTA_Q / WARP_Q) * (CTA_K / WARP_K));
 
             kernel_func<<<grid, block, smem_max>>>(
-              query.data_ptr<int8_t>(), 
-              key.data_ptr<int8_t>(),
+              reinterpret_cast<int8_t*>(query.data_ptr()),
+              reinterpret_cast<int8_t*>(key.data_ptr()),
               reinterpret_cast<int8_t*>(value.data_ptr()),
               reinterpret_cast<DTypeOut*>(output.data_ptr()),
               (RETURN_LSE) ? reinterpret_cast<float*>(lse.data_ptr()) : nullptr,
@@ -189,4 +194,12 @@ torch::Tensor qk_int8_sv_f8_accum_f32_fuse_v_scale_fuse_v_mean_attn(torch::Tenso
   });
 
   return lse;
+}
+
+torch::Tensor qk_int8_sv_f8_accum_f32_fuse_v_scale_fuse_v_mean_attn(torch::Tensor query, torch::Tensor key, torch::Tensor value, torch::Tensor output, torch::Tensor query_scale, torch::Tensor key_scale, torch::Tensor value_scale, torch::Tensor value_mean, int tensor_layout, int is_causal, int qk_quant_gran, float sm_scale, int return_lse) {
+  return qk_sv_f8_accum_f32_fuse_v_scale_fuse_v_mean_attn_impl<DataType::kInt8>(query, key, value, output, query_scale, key_scale, value_scale, value_mean, tensor_layout, is_causal, qk_quant_gran, sm_scale, return_lse);
+}
+
+torch::Tensor qk_fp8_sv_f8_accum_f32_fuse_v_scale_fuse_v_mean_attn(torch::Tensor query, torch::Tensor key, torch::Tensor value, torch::Tensor output, torch::Tensor query_scale, torch::Tensor key_scale, torch::Tensor value_scale, torch::Tensor value_mean, int tensor_layout, int is_causal, int qk_quant_gran, float sm_scale, int return_lse) {
+  return qk_sv_f8_accum_f32_fuse_v_scale_fuse_v_mean_attn_impl<DataType::kE4M3>(query, key, value, output, query_scale, key_scale, value_scale, value_mean, tensor_layout, is_causal, qk_quant_gran, sm_scale, return_lse);
 }

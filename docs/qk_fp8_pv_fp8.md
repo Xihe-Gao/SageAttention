@@ -4,7 +4,7 @@
 
 `qk_fp8_pv_fp8` is an experimental low-level CUDA operator for SM89 and newer GPUs. It performs E4M3 QK matrix multiplication, online softmax, and E4M3 PV matrix multiplication with FP32 accumulation.
 
-This operator is not selected by the high-level `sageattn` API. Callers must quantize Q, K, and V and construct their scale tensors before invoking it.
+The generic `sageattn` dispatcher does not select this experimental path automatically. Use `sageattn_qk_fp8_pv_fp8_cuda` for automatic Triton Q/K quantization, or call the low-level operator with pre-quantized tensors.
 
 ## Supported configurations
 
@@ -54,6 +54,23 @@ For per-thread quantization (`qk_quant_gran=3`):
 - `value_scale`: `[batch, kv_heads, head_dim]`
 
 The dequantization convention is `original = quantized * scale`. E4M3 quantization therefore commonly uses `scale = absmax / 448`.
+
+## High-level interface
+
+```python
+from sageattention import sageattn_qk_fp8_pv_fp8_cuda
+
+out = sageattn_qk_fp8_pv_fp8_cuda(
+    q, k, v,
+    tensor_layout="HND",
+    qk_quant_gran="per_warp",
+    pv_accum_dtype="fp32",
+    smooth_k=True,
+    smooth_v=True,
+)
+```
+
+Q is quantized per 32 rows and K per 64 rows by Triton. `smooth_k=True` fuses K mean subtraction into that Triton kernel. V continues to use the existing per-channel CUDA FP8 quantizer; `smooth_v=True` subtracts the V mean during quantization and restores it in the attention CUDA kernel. The initial high-level implementation supports only `qk_quant_gran="per_warp"` and `pv_accum_dtype="fp32"`.
 
 ## Operator interface
 
@@ -113,4 +130,5 @@ Measured on an RTX 5070 with `batch=1`, `heads=8`, `head_dim=128`, BF16 output, 
 - It is not yet tuned for SM120.
 - FP32 QK accumulators increase register pressure and may spill for some configurations.
 - In the tested RTX 5070 shapes, FP8 QK was 27–32% slower than INT8 QK.
-- The public high-level API does not yet quantize Q and K to FP8 automatically.
+- The generic `sageattn` dispatcher does not select this path automatically.
+- The high-level FP8-QK API currently supports only per-warp QK quantization and FP32 PV accumulation.

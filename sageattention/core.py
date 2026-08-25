@@ -46,6 +46,7 @@ except:
 
 from .quant import per_block_int8 as per_block_int8_cuda
 from .quant import per_warp_int8 as per_warp_int8_cuda
+from .triton.quant_per_warp_fp8 import per_warp_fp8
 from .quant import sub_mean
 from .quant import per_channel_fp8
 
@@ -994,3 +995,80 @@ def sageattn_qk_int8_pv_fp8_cuda_sm90(
         return o, lse / 1.44269504 + lse_correction * sm_scale if smooth_k else lse / 1.44269504
     else:
         return o
+
+
+def sageattn_qk_fp8_pv_fp8_cuda(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
+    tensor_layout: str = "HND", is_causal: bool = False,
+    qk_quant_gran: str = "per_warp", sm_scale: Optional[float] = None,
+    pv_accum_dtype: str = "fp32", smooth_k: bool = True,
+    smooth_v: bool = False, return_lse: bool = False, **kwargs: Any,
+) -> torch.Tensor:
+    """E4M3-QK/E4M3-PV attention with Triton QK quantization."""
+    dtype = q.dtype
+    assert SM89_ENABLED, "SM89-family kernel is not available."
+    assert q.is_cuda, "Input tensors must be on CUDA."
+    assert dtype in (torch.float16, torch.bfloat16)
+    assert q.device == k.device == v.device
+    assert q.dtype == k.dtype == v.dtype
+    if tensor_layout not in ("HND", "NHD"):
+        raise ValueError(f"Unknown tensor layout: {tensor_layout}")
+    if qk_quant_gran != "per_warp":
+        raise ValueError("FP8 QK currently supports qk_quant_gran='per_warp' only")
+    if pv_accum_dtype != "fp32":
+        raise ValueError("FP8 QK currently supports pv_accum_dtype='fp32' only")
+
+    torch.cuda.set_device(v.device)
+    layout = 0 if tensor_layout == "NHD" else 1
+    causal = int(is_causal)
+    return_lse_i = int(return_lse)
+    seq_dim = 1 if layout == 0 else 2
+    head_axis = 2 if layout == 0 else 1
+    head_dim_og = q.size(-1)
+    if head_dim_og < 64:
+        pad = 64 - head_dim_og
+    elif head_dim_og < 128:
+        pad = 128 - head_dim_og
+    elif head_dim_og == 128:
+        pad = 0
+    else:
+        raise ValueError(f"Unsupported head_dim: {head_dim_og}")
+    if pad:
+        q, k, v = (F.pad(x, (0, pad)) for x in (q, k, v))
+    assert q.stride(-1) == k.stride(-1) == v.stride(-1) == 1
+    if sm_scale is None:
+        sm_scale = head_dim_og ** -0.5
+
+    km = None
+    if smooth_k:
+        km = k.mean(dim=seq_dim, keepdim=True)
+        q_per_kv = q.size(head_axis) // k.size(head_axis)
+        km_q = torch.repeat_interleave(km, q_per_kv, dim=head_axis) if q_per_kv > 1 else km
+        if return_lse:
+            if tensor_layout == "NHD":
+                lse_correction = torch.matmul(
+                    q.transpose(1, 2), km_q.transpose(1, 2).transpose(2, 3)
+                ).squeeze(-1).float()
+            else:
+                lse_correction = torch.matmul(q, km_q.transpose(2, 3)).squeeze(-1).float()
+
+    q_fp8, q_scale, k_fp8, k_scale = per_warp_fp8(
+        q, k, km, BLKQ=128, WARPQ=32, BLKK=64, tensor_layout=tensor_layout)
+    v_fp8, v_scale, vm = per_channel_fp8(
+        v, tensor_layout=tensor_layout, scale_max=448.0, smooth_v=smooth_v)
+    output = torch.empty(q.shape, dtype=dtype, device=q.device)
+    if smooth_v:
+        lse = sm89_compile.qk_fp8_pv_fp8_fuse_v_mean(
+            q_fp8, k_fp8, v_fp8, output, q_scale, k_scale, v_scale, vm,
+            layout, causal, 2, sm_scale, return_lse_i)
+    else:
+        lse = sm89_compile.qk_fp8_pv_fp8(
+            q_fp8, k_fp8, v_fp8, output, q_scale, k_scale, v_scale,
+            layout, causal, 2, sm_scale, return_lse_i)
+    output = output[..., :head_dim_og]
+    if not return_lse:
+        return output
+    lse = lse / 1.44269504
+    if smooth_k:
+        lse = lse + lse_correction * sm_scale
+    return output, lse
