@@ -42,7 +42,7 @@
 #define MMA_SV_K 32
 
 template<uint32_t CTA_Q, uint32_t CTA_K, uint32_t WARP_Q, uint32_t WARP_K, uint32_t head_dim, DataType DTypeQK, QuantGranularity Q_GRAN, QuantGranularity K_GRAN,
-        typename DTypeSVAccum = float, bool use_inst_buffer = false, typename DTypeOut = half, ComputeUnit DenominatorAccumUnit, MaskMode mask_mode = MaskMode::kNone, bool return_lse = false, bool fuse_v_scale=false, bool fuse_v_mean=false, bool use_pv_fp16_accu=false>
+        typename DTypeSVAccum = float, bool use_inst_buffer = false, typename DTypeOut = half, ComputeUnit DenominatorAccumUnit, MaskMode mask_mode = MaskMode::kNone, bool return_lse = false, bool fuse_v_scale=false, bool fuse_v_mean=false, bool use_pv_fp16_accu=false, bool fuse_q_mean=false>
 __global__ void qk_int_sv_f8_attn_kernel(int8_t *__restrict__ Q, int8_t *__restrict__ K, int8_t *__restrict__ V, DTypeOut *__restrict__ O, float *__restrict__ Lse,
                       float *__restrict__ Q_scale, float *__restrict__ K_scale, float *__restrict__ V_scale, float *__restrict__ V_mean,
                       const uint32_t qo_len, const uint32_t kv_len, const uint32_t num_kv_groups,
@@ -50,7 +50,7 @@ __global__ void qk_int_sv_f8_attn_kernel(int8_t *__restrict__ Q, int8_t *__restr
                       const uint32_t stride_bz_k, const uint32_t stride_seq_k, const uint32_t stride_h_k,
                       const uint32_t stride_bz_v, const uint32_t stride_h_v, const uint32_t stride_d_v,
                       const uint32_t stride_bz_o, const uint32_t stride_seq_o, const uint32_t stride_h_o,
-                      float sm_scale)
+                      float sm_scale, float *__restrict__ Q_mean_bias)
 {
   // compile time check
   static_assert(DTypeQK == DataType::kInt8 || DTypeQK == DataType::kInt4 || DTypeQK == DataType::kE4M3,
@@ -86,6 +86,10 @@ __global__ void qk_int_sv_f8_attn_kernel(int8_t *__restrict__ Q, int8_t *__restr
   const uint32_t bx = blockIdx.x;
   const uint32_t num_qo_heads = gridDim.y;
   const uint32_t head_id = blockIdx.y;
+
+  const float *Q_mean_bias_base = fuse_q_mean
+      ? Q_mean_bias + (batch_id * num_qo_heads + head_id) * kv_len
+      : nullptr;
 
   // transfer to base 2 instead of base e with better numerical efficiency
   sm_scale *= math::log2e;
@@ -303,6 +307,9 @@ __global__ void qk_int_sv_f8_attn_kernel(int8_t *__restrict__ Q, int8_t *__restr
       }
     }
 
+    if constexpr (fuse_q_mean)
+      add_q_mean_bias<num_tiles_q, num_tiles_k>(Q_mean_bias_base, K_idx_lane_base, RS_f32, kv_len, 1.0f / dequant_scale);
+
     K_idx_lane_base += CTA_K;
 
     if constexpr (std::is_same<DTypeSVAccum, float>::value)
@@ -406,6 +413,9 @@ __global__ void qk_int_sv_f8_attn_kernel(int8_t *__restrict__ Q, int8_t *__restr
         }
       }
     }
+
+    if constexpr (fuse_q_mean)
+      add_q_mean_bias<num_tiles_q, num_tiles_k>(Q_mean_bias_base, K_idx_lane_base, RS_f32, kv_len, 1.0f);
 
     if constexpr (mask_mode == MaskMode::kCausal)
     {
@@ -514,6 +524,9 @@ __global__ void qk_int_sv_f8_attn_kernel(int8_t *__restrict__ Q, int8_t *__restr
         }
       }
     }
+
+    if constexpr (fuse_q_mean)
+      add_q_mean_bias<num_tiles_q, num_tiles_k>(Q_mean_bias_base, K_idx_lane_base, RS_f32, kv_len, 1.0f);
 
     if constexpr (mask_mode == MaskMode::kCausal)
     {

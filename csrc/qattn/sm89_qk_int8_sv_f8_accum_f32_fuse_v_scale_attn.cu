@@ -1,6 +1,6 @@
 #include "attn_cuda_sm89.h"
 #include "qk_int_sv_f8_cuda_sm89.cuh"
-template <DataType DTypeQK>
+template <DataType DTypeQK, bool FuseQMean = false>
 static torch::Tensor qk_sv_f8_accum_f32_fuse_v_scale_attn_impl(torch::Tensor query,
                     torch::Tensor key,
                     torch::Tensor value,
@@ -8,6 +8,7 @@ static torch::Tensor qk_sv_f8_accum_f32_fuse_v_scale_attn_impl(torch::Tensor que
                     torch::Tensor query_scale,
                     torch::Tensor key_scale,
                     torch::Tensor value_scale,
+                    torch::Tensor query_bias,
                     int tensor_layout,
                     int is_causal,
                     int qk_quant_gran,
@@ -21,6 +22,7 @@ static torch::Tensor qk_sv_f8_accum_f32_fuse_v_scale_attn_impl(torch::Tensor que
   CHECK_CUDA(query_scale);
   CHECK_CUDA(key_scale);
   CHECK_CUDA(value_scale);
+  if constexpr (FuseQMean) CHECK_CUDA(query_bias);
 
   CHECK_LASTDIM_CONTIGUOUS(query);
   CHECK_LASTDIM_CONTIGUOUS(key);
@@ -29,6 +31,7 @@ static torch::Tensor qk_sv_f8_accum_f32_fuse_v_scale_attn_impl(torch::Tensor que
   CHECK_CONTIGUOUS(query_scale);
   CHECK_CONTIGUOUS(key_scale);
   CHECK_CONTIGUOUS(value_scale);
+  if constexpr (FuseQMean) CHECK_CONTIGUOUS(query_bias);
 
   if constexpr (DTypeQK == DataType::kInt8) {
     CHECK_DTYPE(query, torch::kInt8);
@@ -41,6 +44,7 @@ static torch::Tensor qk_sv_f8_accum_f32_fuse_v_scale_attn_impl(torch::Tensor que
   CHECK_DTYPE(query_scale, torch::kFloat32);
   CHECK_DTYPE(key_scale, torch::kFloat32);
   CHECK_DTYPE(value_scale, torch::kFloat32);
+  if constexpr (FuseQMean) CHECK_DTYPE(query_bias, torch::kFloat32);
 
   CHECK_DIMS(query, 4);
   CHECK_DIMS(key, 4);
@@ -49,6 +53,7 @@ static torch::Tensor qk_sv_f8_accum_f32_fuse_v_scale_attn_impl(torch::Tensor que
   CHECK_DIMS(query_scale, 3);
   CHECK_DIMS(key_scale, 3);
   CHECK_DIMS(value_scale, 3);
+  if constexpr (FuseQMean) CHECK_DIMS(query_bias, 3);
 
   const int batch_size = query.size(0);
   const int head_dim = query.size(3);
@@ -152,12 +157,13 @@ static torch::Tensor qk_sv_f8_accum_f32_fuse_v_scale_attn_impl(torch::Tensor que
             }
 
             CHECK_SHAPE(value_scale, batch_size, num_kv_heads, head_dim);
+            if constexpr (FuseQMean) CHECK_SHAPE(query_bias, batch_size, num_qo_heads, kv_len);
 
             //                                     smem_Q                                     smem_K                            smem_V                     smem_O
             size_t smem_max = std::max(CTA_Q * HEAD_DIM * sizeof(int8_t) + CTA_K * HEAD_DIM * sizeof(int8_t) + CTA_K * HEAD_DIM * sizeof(int8_t), CTA_Q * HEAD_DIM * sizeof(half));
 
             auto kernel_func = qk_int_sv_f8_attn_kernel<CTA_Q, CTA_K, WARP_Q, WARP_K, HEAD_DIM, DTypeQK, static_cast<QuantGranularity>(QK_QUANT_GRAN), static_cast<QuantGranularity>(QK_QUANT_GRAN),
-                                                        float, false, DTypeOut, ComputeUnit::kCudaCore, mask_mode, RETURN_LSE, true, false, false>;
+                                                        float, false, DTypeOut, ComputeUnit::kCudaCore, mask_mode, RETURN_LSE, true, false, false, FuseQMean>;
 
             cudaFuncSetAttribute(kernel_func, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_max);
 
@@ -181,7 +187,7 @@ static torch::Tensor qk_sv_f8_accum_f32_fuse_v_scale_attn_impl(torch::Tensor que
               stride_bz_k, stride_seq_k, stride_h_k,
               stride_bz_v, stride_h_v, stride_d_v,
               stride_bz_o, stride_seq_o, stride_h_o,
-              sm_scale);
+              sm_scale, (FuseQMean ? reinterpret_cast<float*>(query_bias.data_ptr()) : nullptr));
           });
         });
       });
@@ -192,9 +198,13 @@ static torch::Tensor qk_sv_f8_accum_f32_fuse_v_scale_attn_impl(torch::Tensor que
 }
 
 torch::Tensor qk_int8_sv_f8_accum_f32_fuse_v_scale_attn(torch::Tensor query, torch::Tensor key, torch::Tensor value, torch::Tensor output, torch::Tensor query_scale, torch::Tensor key_scale, torch::Tensor value_scale, int tensor_layout, int is_causal, int qk_quant_gran, float sm_scale, int return_lse) {
-  return qk_sv_f8_accum_f32_fuse_v_scale_attn_impl<DataType::kInt8>(query, key, value, output, query_scale, key_scale, value_scale, tensor_layout, is_causal, qk_quant_gran, sm_scale, return_lse);
+  return qk_sv_f8_accum_f32_fuse_v_scale_attn_impl<DataType::kInt8>(query, key, value, output, query_scale, key_scale, value_scale, torch::Tensor(), tensor_layout, is_causal, qk_quant_gran, sm_scale, return_lse);
 }
 
 torch::Tensor qk_fp8_sv_f8_accum_f32_fuse_v_scale_attn(torch::Tensor query, torch::Tensor key, torch::Tensor value, torch::Tensor output, torch::Tensor query_scale, torch::Tensor key_scale, torch::Tensor value_scale, int tensor_layout, int is_causal, int qk_quant_gran, float sm_scale, int return_lse) {
-  return qk_sv_f8_accum_f32_fuse_v_scale_attn_impl<DataType::kE4M3>(query, key, value, output, query_scale, key_scale, value_scale, tensor_layout, is_causal, qk_quant_gran, sm_scale, return_lse);
+  return qk_sv_f8_accum_f32_fuse_v_scale_attn_impl<DataType::kE4M3>(query, key, value, output, query_scale, key_scale, value_scale, torch::Tensor(), tensor_layout, is_causal, qk_quant_gran, sm_scale, return_lse);
+}
+
+torch::Tensor qk_fp8_sv_f8_accum_f32_fuse_v_scale_fuse_q_mean_attn(torch::Tensor query, torch::Tensor key, torch::Tensor value, torch::Tensor output, torch::Tensor query_scale, torch::Tensor key_scale, torch::Tensor value_scale, torch::Tensor query_bias, int tensor_layout, int is_causal, int qk_quant_gran, float sm_scale, int return_lse) {
+  return qk_sv_f8_accum_f32_fuse_v_scale_attn_impl<DataType::kE4M3, true>(query, key, value, output, query_scale, key_scale, value_scale, query_bias, tensor_layout, is_causal, qk_quant_gran, sm_scale, return_lse);
 }

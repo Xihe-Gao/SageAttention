@@ -104,6 +104,7 @@ out = sageattn_qk_fp8_pv_fp8_cuda(
     tensor_layout="HND",
     qk_quant_gran="per_warp",
     pv_accum_dtype="fp32",
+    smooth_q=True,
     smooth_k=True,
     smooth_v=True,
 )
@@ -111,9 +112,11 @@ out = sageattn_qk_fp8_pv_fp8_cuda(
 print(out.shape, out.dtype)
 ```
 
-Q is quantized per 32 rows and K per 64 rows by Triton. `smooth_k=True` fuses K mean subtraction into that Triton kernel. V continues to use the existing per-channel CUDA FP8 quantizer; `smooth_v=True` subtracts the V mean during quantization and restores it in the attention CUDA kernel. The initial high-level implementation supports only `qk_quant_gran="per_warp"` and `pv_accum_dtype="fp32"`.
+Q is quantized per 32 rows and K per 64 rows by Triton. `smooth_q=True` subtracts the per-head sequence mean from Q and generates a `[batch, q_heads, kv_len]` Triton correction vector. The CUDA kernel adds `q_mean @ dequant(K).T` to the QK logits before masking and softmax, preserving the quantized-K attention expression. `smooth_k=True` fuses K mean subtraction into that Triton kernel. V continues to use the existing per-channel CUDA FP8 quantizer; `smooth_v=True` subtracts the V mean during quantization and restores it in the attention CUDA kernel. The initial high-level implementation supports only `qk_quant_gran="per_warp"` and `pv_accum_dtype="fp32"`.
 
 Use `tensor_layout="NHD"` for `[batch, sequence, heads, head_dim]`, `is_causal=True` for causal self-attention, and `return_lse=True` to return `(output, lse)`. The generic `sageattn(...)` dispatcher does not select this experimental path automatically.
+
+`smooth_q` can be combined independently with `smooth_k` and `smooth_v`. It uses additional FP32 workspace of `batch * q_heads * kv_len` elements and adds one Triton correction kernel plus correction-vector reads in the CUDA attention kernel. It does not allocate an `Nq * Nk` matrix.
 
 ## Operator interface
 
@@ -145,7 +148,7 @@ The operator writes attention output into `output` and returns an empty tensor u
 
 ## Correctness test against BF16 SDPA
 
-This smoke test covers Triton FP8 Q/K quantization, `smooth_k`, `smooth_v`, and the CUDA kernel:
+This smoke test covers Triton FP8 Q/K quantization, `smooth_q`, `smooth_k`, `smooth_v`, and the CUDA kernel:
 
 ```bash
 python - <<'PY'
@@ -160,7 +163,7 @@ v = torch.randn_like(q)
 reference = F.scaled_dot_product_attention(q, k, v)
 output = sageattn_qk_fp8_pv_fp8_cuda(
     q, k, v, tensor_layout="HND", pv_accum_dtype="fp32",
-    smooth_k=True, smooth_v=True,
+    smooth_q=True,     smooth_k=True, smooth_v=True,
 )
 relative_l2 = (output.float() - reference.float()).norm() / reference.float().norm()
 print(f"relative L2: {relative_l2.item():.6%}")
@@ -170,6 +173,16 @@ PY
 ```
 
 The 10% assertion is a broad smoke-test threshold, not an accuracy guarantee; error varies with input distribution and shape.
+
+To test smooth-Q on a distribution where it is useful, add a channel bias to Q and compare both modes:
+
+```python
+q = torch.randn(1, 8, 1024, 128, device="cuda", dtype=torch.bfloat16) + 3
+plain = sageattn_qk_fp8_pv_fp8_cuda(q, k, v, smooth_q=False)
+smoothed = sageattn_qk_fp8_pv_fp8_cuda(q, k, v, smooth_q=True)
+```
+
+On tested D64 biased-Q inputs (`Q = random + 3`), smooth-Q reduced relative L2 from approximately 7.9--9.4% to 5.8--7.2%. On D128 causal GQA with smooth-Q, smooth-K, and smooth-V, relative L2 was approximately 2.08%; HND and NHD results matched.
 
 ## Benchmark
 
@@ -234,3 +247,4 @@ A constant-V edge test with sequence lengths 193 and 256 verified mean restorati
 - In the tested RTX 5070 shapes, FP8 QK was 27–32% slower than INT8 QK.
 - The generic `sageattn` dispatcher does not select this path automatically.
 - The high-level FP8-QK API currently supports only per-warp QK quantization and FP32 PV accumulation.
+- smooth-Q correction is mathematically exact relative to the dequantized FP8 K used by the kernel, not relative to the original unquantized K.

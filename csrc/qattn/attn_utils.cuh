@@ -322,6 +322,24 @@ __device__ __forceinline__ void compute_int_qk(const smem_t<swizzle_mode, stride
   offset_K -= 2 * num_tiles_qk_inner;
 }
 
+template <uint32_t num_tiles_q, uint32_t num_tiles_k>
+__device__ __forceinline__ void add_q_mean_bias(
+    const float *__restrict__ bias, const uint32_t &K_idx_lane_base,
+    float RS[][num_tiles_k][8], const uint32_t &kv_len, const float multiplier)
+{
+#pragma unroll
+  for (uint32_t fq = 0; fq < num_tiles_q; fq++) {
+#pragma unroll
+    for (uint32_t fk = 0; fk < num_tiles_k; fk++) {
+#pragma unroll
+      for (uint32_t k = 0; k < 8; k++) {
+        const uint32_t kv_idx = K_idx_lane_base + fk * 16 + 8 * (k / 4) + k % 2;
+        if (kv_idx < kv_len) RS[fq][fk][k] += bias[kv_idx] * multiplier;
+      }
+    }
+  }
+}
+
 template <uint32_t num_tiles_q, uint32_t num_tiles_k, typename DTypeQKAccum>
 __device__ __forceinline__ void apply_causal_mask(const uint32_t &Q_idx_lane_base, const uint32_t &K_idx_lane_base, DTypeQKAccum RS[][num_tiles_k][8])
 {

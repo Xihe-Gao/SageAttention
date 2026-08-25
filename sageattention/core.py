@@ -46,7 +46,7 @@ except:
 
 from .quant import per_block_int8 as per_block_int8_cuda
 from .quant import per_warp_int8 as per_warp_int8_cuda
-from .triton.quant_per_warp_fp8 import per_warp_fp8
+from .triton.quant_per_warp_fp8 import per_warp_fp8, q_mean_k_bias
 from .quant import sub_mean
 from .quant import per_channel_fp8
 
@@ -1002,6 +1002,7 @@ def sageattn_qk_fp8_pv_fp8_cuda(
     tensor_layout: str = "HND", is_causal: bool = False,
     qk_quant_gran: str = "per_warp", sm_scale: Optional[float] = None,
     pv_accum_dtype: str = "fp32", smooth_k: bool = True,
+    smooth_q: bool = False,
     smooth_v: bool = False, return_lse: bool = False, **kwargs: Any,
 ) -> torch.Tensor:
     """E4M3-QK/E4M3-PV attention with Triton QK quantization."""
@@ -1052,12 +1053,22 @@ def sageattn_qk_fp8_pv_fp8_cuda(
             else:
                 lse_correction = torch.matmul(q, km_q.transpose(2, 3)).squeeze(-1).float()
 
-    q_fp8, q_scale, k_fp8, k_scale = per_warp_fp8(
-        q, k, km, BLKQ=128, WARPQ=32, BLKK=64, tensor_layout=tensor_layout)
+    q_fp8, q_scale, k_fp8, k_scale, q_mean = per_warp_fp8(
+        q, k, km, BLKQ=128, WARPQ=32, BLKK=64,
+        tensor_layout=tensor_layout, smooth_q=smooth_q)
+    query_bias = q_mean_k_bias(q_mean, k_fp8, k_scale, tensor_layout) if smooth_q else None
     v_fp8, v_scale, vm = per_channel_fp8(
         v, tensor_layout=tensor_layout, scale_max=448.0, smooth_v=smooth_v)
     output = torch.empty(q.shape, dtype=dtype, device=q.device)
-    if smooth_v:
+    if smooth_q and smooth_v:
+        lse = sm89_compile.qk_fp8_pv_fp8_fuse_q_mean_fuse_v_mean(
+            q_fp8, k_fp8, v_fp8, output, q_scale, k_scale, v_scale, vm,
+            query_bias, layout, causal, 2, sm_scale, return_lse_i)
+    elif smooth_q:
+        lse = sm89_compile.qk_fp8_pv_fp8_fuse_q_mean(
+            q_fp8, k_fp8, v_fp8, output, q_scale, k_scale, v_scale,
+            query_bias, layout, causal, 2, sm_scale, return_lse_i)
+    elif smooth_v:
         lse = sm89_compile.qk_fp8_pv_fp8_fuse_v_mean(
             q_fp8, k_fp8, v_fp8, output, q_scale, k_scale, v_scale, vm,
             layout, causal, 2, sm_scale, return_lse_i)
