@@ -4,7 +4,41 @@
 
 `qk_fp8_pv_fp8` is an experimental low-level CUDA operator for SM89 and newer GPUs. It performs E4M3 QK matrix multiplication, online softmax, and E4M3 PV matrix multiplication with FP32 accumulation.
 
+For a source-level reading guide, see [`fp8_fp8_kernel_walkthrough.md`](fp8_fp8_kernel_walkthrough.md).
+
 The generic `sageattn` dispatcher does not select this experimental path automatically. Use `sageattn_qk_fp8_pv_fp8_cuda` for automatic Triton Q/K quantization, or call the low-level operator with pre-quantized tensors.
+
+## Changed and added files
+
+The feature branch changes the following areas relative to `main`:
+
+| Area | File | Change |
+| :--- | :--- | :--- |
+| Public API | `sageattention/core.py` | Adds the high-level FP8-QK/FP8-PV entry, padding, smoothing, four-way dispatch, and LSE correction. |
+| Public API | `sageattention/__init__.py` | Exports `sageattn_qk_fp8_pv_fp8_cuda`. |
+| Triton | `sageattention/triton/quant_per_warp_fp8.py` | New grouped E4M3 Q/K quantizer, Q-mean reduction, and smooth-Q score-correction kernel. |
+| Python bindings | `sageattention/sm89_compile.py` | Registers base, smooth-Q, smooth-V, and smooth-QV custom operators and fake implementations. |
+| V preprocessing | `csrc/fused/fused.cu` | Extends per-channel FP8 quantization with correct mean restoration data and safe zero-range scaling. |
+| CUDA declarations | `csrc/qattn/attn_cuda_sm89.h` | Declares the FP8-QK launcher variants. |
+| CUDA bindings | `csrc/qattn/pybind_sm89.cpp` | Exposes the new launcher variants to Python. |
+| CUDA main loop | `csrc/qattn/qk_int_sv_f8_cuda_sm89.cuh` | Enables E4M3 QK in the shared attention template and threads optional Q bias/V mean through the kernel. |
+| CUDA helpers | `csrc/qattn/attn_utils.cuh` | Adds FP8 QK MMA/dequantization and smooth-Q bias restoration before mask/softmax. |
+| CUDA launchers | `csrc/qattn/sm89_qk_int8_sv_f8_accum_f32_fuse_v_scale_attn.cu` | Instantiates FP8 QK with FP32 PV accumulation, with optional smooth-Q. |
+| CUDA launchers | `csrc/qattn/sm89_qk_int8_sv_f8_accum_f32_fuse_v_scale_fuse_v_mean_attn.cu` | Adds the smooth-V and combined smooth-QV launch variants. |
+| Shared launchers | `csrc/qattn/sm89_qk_int8_sv_f8_accum_f16_attn_inst_buf.cu` | Updates the shared kernel call signature. |
+| Shared launchers | `csrc/qattn/sm89_qk_int8_sv_f8_accum_f16_fuse_v_scale_attn_inst_buf.cu` | Updates the shared kernel call signature. |
+| Shared launchers | `csrc/qattn/sm89_qk_int8_sv_f8_accum_f32_attn.cu` | Updates the shared kernel call signature. |
+| Shared launchers | `csrc/qattn/sm89_qk_int8_sv_f8_accum_f32_attn_inst_buf.cu` | Updates the shared kernel call signature. |
+| Shared launchers | `csrc/qattn/sm89_qk_int8_sv_f8_accum_f32_fuse_v_scale_attn_inst_buf.cu` | Updates the shared kernel call signature. |
+| Benchmark | `bench/bench_qk_fp8_pv_fp8.py` | Adds kernel-only BF16, INT8+FP8, FP8, and FP8+smooth-V comparison. |
+| Benchmark | `bench/bench_qk_fp8_smooth.py` | Adds end-to-end FP8, smooth-Q, smooth-V, and smooth-QV comparison. |
+| Benchmark docs | `bench/README.md` | Documents the new benchmark commands. |
+| Main docs | `README.md` | Adds the experimental FP8 kernel entry. |
+| Usage docs | `docs/qk_fp8_pv_fp8.md` | Documents build, API, smoothing, validation, and results. |
+| Source guide | `docs/int8_fp8_kernel_walkthrough.md` | Adds the INT8-QK/FP8-PV source-reading reference. |
+| Source guide | `docs/fp8_fp8_kernel_walkthrough.md` | Adds the complete FP8-QK/FP8-PV source-reading path. |
+
+Files named `qk_int` are shared template implementation files. The new FP8 wrappers select `DataType::kE4M3`; the historical filename does not mean that the FP8-only path performs INT8 QK.
 
 ## Quick start
 
@@ -329,6 +363,38 @@ seq_len,path,e2e_ms,relative_l2,mean_relative,max_relative
 `e2e_ms` times the complete high-level call, including Q/K/V quantization, Q-mean reduction, correction generation, temporary output/workspace allocation, and the CUDA attention kernel. Input creation and BF16 reference computation are outside the timed region. Triton JIT compilation occurs during warmup and is excluded from measured repetitions.
 
 Use `--warmup` and `--repeats` to control timing stability. Use `--q-offset` and `--v-offset` to test whether smoothing helps distributions resembling the target model; zero-centered random inputs often show little benefit.
+
+### Final smooth-Q comparison
+
+The following end-to-end results were measured on the runtime-reported `NVIDIA GeForce RTX 5070` with `batch=1`, `heads=8`, `head_dim=128`, BF16 input/output, HND layout, non-causal attention, per-warp Q/K scales, `smooth_k=True`, and biased inputs `Q = random + 3`, `V = random + 3`:
+
+```bash
+python bench/bench_qk_fp8_smooth.py \
+    --seq-len 1024 2048 4096 \
+    --q-offset 3 --v-offset 3 \
+    --warmup 20 --repeats 100
+```
+
+| Sequence | Path | End-to-end | Relative L2 | Mean relative | Max relative |
+| ---: | :--- | ---: | ---: | ---: | ---: |
+| 1024 | FP8 | 0.2756 ms | 1.6536% | 1.2609% | 6.9519% |
+| 1024 | FP8 + smooth-Q | 0.3613 ms | 1.4895% | 1.1359% | 5.8824% |
+| 1024 | FP8 + smooth-V | 0.2683 ms | 1.1111% | 0.7763% | 6.9519% |
+| 1024 | FP8 + smooth-QV | 0.3566 ms | 0.8439% | 0.5795% | 4.2781% |
+| 2048 | FP8 | 0.2762 ms | 1.4496% | 1.0738% | 6.6298% |
+| 2048 | FP8 + smooth-Q | 0.3648 ms | 1.3078% | 0.9686% | 4.9724% |
+| 2048 | FP8 + smooth-V | 0.2742 ms | 0.9918% | 0.6976% | 6.0773% |
+| 2048 | FP8 + smooth-QV | 0.3618 ms | 0.7677% | 0.5380% | 4.5580% |
+| 4096 | FP8 | 0.6753 ms | 1.2713% | 0.9437% | 7.0707% |
+| 4096 | FP8 + smooth-Q | 0.7910 ms | 1.1381% | 0.8479% | 5.0505% |
+| 4096 | FP8 + smooth-V | 0.6760 ms | 0.9188% | 0.6419% | 5.5556% |
+| 4096 | FP8 + smooth-QV | 0.7965 ms | 0.7227% | 0.4999% | 5.4293% |
+
+Compared with plain FP8, smooth-Q alone reduced relative L2 by approximately 9.8--10.5% and reduced max-relative error at all three sequence lengths. Its end-to-end latency increased by approximately 17--32% because it adds a Q-mean reduction, a Triton correction kernel, FP32 correction workspace, and correction reads in the CUDA attention loop.
+
+With both Q and V offset in this test, smooth-QV produced the lowest relative L2 and mean-relative error: relative L2 improved by approximately 43--49% versus plain FP8. Smoothing is data-dependent; these gains should not be assumed for naturally zero-centered tensors.
+
+These times include quantization, smoothing, temporary allocation, and attention. They are a separate measurement scope from the kernel-only table below. Small timing inversions such as smooth-V versus plain FP8 are within run-to-run measurement variation.
 
 ## Kernel-only benchmark
 
