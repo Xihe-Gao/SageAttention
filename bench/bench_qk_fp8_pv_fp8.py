@@ -27,9 +27,13 @@ def quantize_fp8_per_rows(x: torch.Tensor, rows: int):
     return quantized.transpose(1, 2).contiguous(), scale
 
 
-def relative_l2(output: torch.Tensor, reference: torch.Tensor):
-    error = output.float() - reference.float()
-    return (error.norm() / reference.float().norm()).item()
+def error_stats(output: torch.Tensor, reference: torch.Tensor):
+    error = (output.float() - reference.float()).abs()
+    reference = reference.float().abs()
+    relative_l2 = error.norm() / reference.norm().clamp_min(1e-12)
+    mean_relative = error.mean() / reference.mean().clamp_min(1e-12)
+    max_relative = error.max() / reference.max().clamp_min(1e-12)
+    return relative_l2.item(), mean_relative.item(), max_relative.item()
 
 
 def benchmark(fn, args, warmup: int, repeats: int):
@@ -61,7 +65,9 @@ def main():
     torch.cuda.manual_seed_all(1234)
     print(f"GPU: {torch.cuda.get_device_name()}")
     print("seq_len,bf16_ms,int8_fp8_ms,fp8_fp8_ms,fp8_fp8_smooth_v_ms,"
-          "int8_rel_l2,fp8_rel_l2,fp8_smooth_v_rel_l2")
+          "int8_rel_l2,int8_mean_rel,int8_max_rel,"
+          "fp8_rel_l2,fp8_mean_rel,fp8_max_rel,"
+          "fp8_smooth_v_rel_l2,fp8_smooth_v_mean_rel,fp8_smooth_v_max_rel")
 
     for seq_len in args.seq_len:
         shape = (args.batch_size, seq_len, args.num_heads, args.head_dim)
@@ -123,12 +129,16 @@ def main():
             qattn.qk_fp8_sv_f8_accum_f32_fuse_v_scale_fuse_v_mean_attn,
             fp8_smooth_args, args.warmup, args.repeats,
         )
+        int8_error = error_stats(output_i, reference)
+        fp8_error = error_stats(output_f, reference)
+        fp8_smooth_error = error_stats(output_f_smooth, reference)
         print(
             f"{seq_len},{bf16_ms:.6f},{int8_ms:.6f},{fp8_ms:.6f},"
             f"{fp8_smooth_ms:.6f},"
-            f"{relative_l2(output_i, reference):.6f},"
-            f"{relative_l2(output_f, reference):.6f},"
-            f"{relative_l2(output_f_smooth, reference):.6f}"
+            f"{int8_error[0]:.6f},{int8_error[1]:.6f},{int8_error[2]:.6f},"
+            f"{fp8_error[0]:.6f},{fp8_error[1]:.6f},{fp8_error[2]:.6f},"
+            f"{fp8_smooth_error[0]:.6f},{fp8_smooth_error[1]:.6f},"
+            f"{fp8_smooth_error[2]:.6f}"
         )
 
 

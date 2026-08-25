@@ -378,10 +378,11 @@ __global__ void MeanScaleKernel(T *__restrict__ input, int8_t *__restrict__ outp
 
   if (thread_id == 0)
   {
-    s_mean_val = block_sum_val / fp8_padded_num_tokens;
-
     if constexpr (sub_mean)
     {
+      // Padded entries are zero, so the sum is unchanged; divide by the
+      // original token count to recover the actual channel mean.
+      s_mean_val = block_sum_val / num_tokens;
       s_amax_val = fmaxf(fabsf(block_max_val - s_mean_val), fabsf(block_min_val - s_mean_val));
       mean[batch_id * stride_bz_mean + head_id * stride_h_mean + d_id] = s_mean_val;
     }
@@ -390,6 +391,7 @@ __global__ void MeanScaleKernel(T *__restrict__ input, int8_t *__restrict__ outp
       s_amax_val = fmaxf(fabsf(block_max_val), fabsf(block_min_val));
     }
 
+    s_amax_val = fmaxf(s_amax_val, 1.0e-12f);
     scale[batch_id * stride_bz_scale + head_id * stride_h_scale + d_id] = s_amax_val / scale_max;
   }
 

@@ -186,13 +186,17 @@ python bench/bench_qk_fp8_pv_fp8.py --seq-len 1024 2048 --head-dim 128 --causal
 python bench/bench_qk_fp8_pv_fp8.py --seq-len 4096 --warmup 50 --repeats 200
 ```
 
-The benchmark reports kernel latency and relative L2 error:
+The benchmark reports kernel latency and three global relative error statistics:
 
 ```text
-relative_l2 = ||output - bf16_reference||_2 / ||bf16_reference||_2
+relative_l2 = ||output - reference||_2 / ||reference||_2
+mean_relative_error = mean(|output - reference|) / mean(|reference|)
+max_relative_error = max(|output - reference|) / max(|reference|)
 ```
 
-CSV columns `bf16_ms`, `int8_fp8_ms`, `fp8_fp8_ms`, and `fp8_fp8_smooth_v_ms` are the BF16 SDPA, INT8-QK/FP8-PV, FP8-QK/FP8-PV, and FP8-QK/FP8-PV + smooth-V latencies. `int8_rel_l2`, `fp8_rel_l2`, and `fp8_smooth_v_rel_l2` are errors relative to BF16 SDPA.
+The globally normalized mean and max definitions avoid unstable element-wise division when a reference element is close to zero.
+
+CSV columns `bf16_ms`, `int8_fp8_ms`, `fp8_fp8_ms`, and `fp8_fp8_smooth_v_ms` are the BF16 SDPA, INT8-QK/FP8-PV, FP8-QK/FP8-PV, and FP8-QK/FP8-PV + smooth-V latencies. Each path reports `_rel_l2`, `_mean_rel`, and `_max_rel` columns relative to BF16 SDPA.
 
 Quantization is performed before timing and is excluded. This compares the attention kernels themselves, not end-to-end high-level API latency. Close other GPU workloads and keep warmup enabled for stable results.
 
@@ -200,13 +204,27 @@ For an end-to-end comparison including quantization and smoothing, time complete
 
 Measured on the runtime-reported `NVIDIA GeForce RTX 5070` with `batch=1`, `heads=8`, `head_dim=128`, BF16 output, non-causal attention, and per-warp scales:
 
-| Sequence length | BF16 SDPA | INT8 QK / FP8 PV | FP8 QK / FP8 PV | FP8 QK / FP8 PV + smooth-V | INT8 relative L2 | FP8 relative L2 | FP8 smooth-V relative L2 |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1024 | 0.1076 ms | 0.0410 ms | 0.0524 ms | 0.0522 ms | 3.74% | 5.19% | 5.21% |
-| 2048 | 0.3141 ms | 0.1179 ms | 0.1534 ms | 0.1533 ms | 3.88% | 5.37% | 5.40% |
-| 4096 | 1.2529 ms | 0.4541 ms | 0.5953 ms | 0.5953 ms | 3.84% | 5.30% | 5.35% |
+| Sequence length | BF16 SDPA | INT8 QK / FP8 PV | FP8 QK / FP8 PV | FP8 QK / FP8 PV + smooth-V |
+| ---: | ---: | ---: | ---: | ---: |
+| 1024 | 0.1072 ms | 0.0408 ms | 0.0521 ms | 0.0522 ms |
+| 2048 | 0.3135 ms | 0.1169 ms | 0.1533 ms | 0.1534 ms |
+| 4096 | 1.2513 ms | 0.4530 ms | 0.5927 ms | 0.5928 ms |
+
+| Sequence length | Path | Relative L2 | Mean relative | Max relative |
+| ---: | :--- | ---: | ---: | ---: |
+| 1024 | INT8 QK / FP8 PV | 3.74% | 3.73% | 4.65% |
+| 1024 | FP8 QK / FP8 PV | 5.19% | 5.15% | 5.81% |
+| 1024 | FP8 QK / FP8 PV + smooth-V | 5.21% | 5.16% | 5.81% |
+| 2048 | INT8 QK / FP8 PV | 3.88% | 3.87% | 3.85% |
+| 2048 | FP8 QK / FP8 PV | 5.37% | 5.33% | 7.69% |
+| 2048 | FP8 QK / FP8 PV + smooth-V | 5.40% | 5.37% | 8.56% |
+| 4096 | INT8 QK / FP8 PV | 3.84% | 3.83% | 4.17% |
+| 4096 | FP8 QK / FP8 PV | 5.30% | 5.27% | 9.62% |
+| 4096 | FP8 QK / FP8 PV + smooth-V | 5.35% | 5.32% | 9.62% |
 
 For these zero-centered random inputs, smooth-V has no accuracy advantage because V already has a near-zero per-channel mean. Its purpose is to reduce FP8 quantization error when V contains a significant channel-wise offset. A separate biased-V correctness test (`v = torch.randn_like(q) + 3`) reduced relative L2 from approximately 0.47--0.53% to 0.20--0.29% in the tested D64 configurations.
+
+A constant-V edge test with sequence lengths 193 and 256 verified mean restoration directly: for V equal to +3 or -2, the smooth-V output was finite and both mean and max absolute errors were exactly 0. The FP8 quantizer clamps a zero centered `absmax` to a small positive value to avoid division by zero.
 
 ## Known limitations
 
