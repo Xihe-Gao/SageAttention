@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from sageattention import _qattn_sm89 as qattn
 from sageattention.quant import per_channel_fp8, per_warp_int8
+from sageattention.triton.quant_per_warp_fp8 import per_warp_fp8, q_mean_k_bias
 
 
 def quantize_fp8_per_rows(x: torch.Tensor, rows: int):
@@ -64,10 +65,13 @@ def main():
     torch.manual_seed(1234)
     torch.cuda.manual_seed_all(1234)
     print(f"GPU: {torch.cuda.get_device_name()}")
-    print("seq_len,bf16_ms,int8_fp8_ms,fp8_fp8_ms,fp8_fp8_smooth_v_ms,"
+    print("seq_len,bf16_ms,int8_fp8_ms,fp8_fp8_ms,fp8_fp8_smooth_q_ms,"
+          "fp8_fp8_smooth_v_ms,fp8_fp8_smooth_qv_ms,"
           "int8_rel_l2,int8_mean_rel,int8_max_rel,"
           "fp8_rel_l2,fp8_mean_rel,fp8_max_rel,"
-          "fp8_smooth_v_rel_l2,fp8_smooth_v_mean_rel,fp8_smooth_v_max_rel")
+          "fp8_smooth_q_rel_l2,fp8_smooth_q_mean_rel,fp8_smooth_q_max_rel,"
+          "fp8_smooth_v_rel_l2,fp8_smooth_v_mean_rel,fp8_smooth_v_max_rel,"
+          "fp8_smooth_qv_rel_l2,fp8_smooth_qv_mean_rel,fp8_smooth_qv_max_rel")
 
     for seq_len in args.seq_len:
         shape = (args.batch_size, seq_len, args.num_heads, args.head_dim)
@@ -88,6 +92,10 @@ def main():
         )
         q_fp8, q_scale_f = quantize_fp8_per_rows(q, 32)
         k_fp8, k_scale_f = quantize_fp8_per_rows(k, 64)
+        q_fp8_smooth, q_scale_smooth, k_fp8_smooth, k_scale_smooth, q_mean = per_warp_fp8(
+            q, k, tensor_layout="NHD", smooth_q=True,
+        )
+        query_bias = q_mean_k_bias(q_mean, k_fp8_smooth, k_scale_smooth, "NHD")
         v_fp8, v_scale, _ = per_channel_fp8(
             v, tensor_layout="NHD", scale_max=448.0, smooth_v=False,
         )
@@ -96,7 +104,9 @@ def main():
         )
         output_i = torch.empty_like(q)
         output_f = torch.empty_like(q)
+        output_f_smooth_q = torch.empty_like(q)
         output_f_smooth = torch.empty_like(q)
+        output_f_smooth_qv = torch.empty_like(q)
         common = (v_fp8, v_scale, 0, int(args.causal), 2, sm_scale, 0)
         int8_args = (
             q_int8, k_int8, common[0], output_i, q_scale_i, k_scale_i,
@@ -106,14 +116,27 @@ def main():
             q_fp8, k_fp8, common[0], output_f, q_scale_f, k_scale_f,
             common[1], *common[2:],
         )
+        fp8_smooth_q_args = (
+            q_fp8_smooth, k_fp8_smooth, v_fp8, output_f_smooth_q,
+            q_scale_smooth, k_scale_smooth, v_scale, query_bias,
+            0, int(args.causal), 2, sm_scale, 0,
+        )
         fp8_smooth_args = (
             q_fp8, k_fp8, v_fp8_smooth, output_f_smooth,
             q_scale_f, k_scale_f, v_scale_smooth, v_mean,
             0, int(args.causal), 2, sm_scale, 0,
         )
+        fp8_smooth_qv_args = (
+            q_fp8_smooth, k_fp8_smooth, v_fp8_smooth, output_f_smooth_qv,
+            q_scale_smooth, k_scale_smooth, v_scale_smooth, v_mean, query_bias,
+            0, int(args.causal), 2, sm_scale, 0,
+        )
         qattn.qk_int8_sv_f8_accum_f32_fuse_v_scale_attn(*int8_args)
         qattn.qk_fp8_sv_f8_accum_f32_fuse_v_scale_attn(*fp8_args)
+        qattn.qk_fp8_sv_f8_accum_f32_fuse_v_scale_fuse_q_mean_attn(*fp8_smooth_q_args)
         qattn.qk_fp8_sv_f8_accum_f32_fuse_v_scale_fuse_v_mean_attn(*fp8_smooth_args)
+        qattn.qk_fp8_sv_f8_accum_f32_fuse_v_scale_fuse_v_mean_fuse_q_mean_attn(
+            *fp8_smooth_qv_args)
         torch.cuda.synchronize()
 
         bf16_ms = benchmark(lambda: bf16_attention(), (), args.warmup, args.repeats)
@@ -125,20 +148,34 @@ def main():
             qattn.qk_fp8_sv_f8_accum_f32_fuse_v_scale_attn,
             fp8_args, args.warmup, args.repeats,
         )
+        fp8_smooth_q_ms = benchmark(
+            qattn.qk_fp8_sv_f8_accum_f32_fuse_v_scale_fuse_q_mean_attn,
+            fp8_smooth_q_args, args.warmup, args.repeats,
+        )
         fp8_smooth_ms = benchmark(
             qattn.qk_fp8_sv_f8_accum_f32_fuse_v_scale_fuse_v_mean_attn,
             fp8_smooth_args, args.warmup, args.repeats,
         )
+        fp8_smooth_qv_ms = benchmark(
+            qattn.qk_fp8_sv_f8_accum_f32_fuse_v_scale_fuse_v_mean_fuse_q_mean_attn,
+            fp8_smooth_qv_args, args.warmup, args.repeats,
+        )
         int8_error = error_stats(output_i, reference)
         fp8_error = error_stats(output_f, reference)
+        fp8_smooth_q_error = error_stats(output_f_smooth_q, reference)
         fp8_smooth_error = error_stats(output_f_smooth, reference)
+        fp8_smooth_qv_error = error_stats(output_f_smooth_qv, reference)
         print(
             f"{seq_len},{bf16_ms:.6f},{int8_ms:.6f},{fp8_ms:.6f},"
-            f"{fp8_smooth_ms:.6f},"
+            f"{fp8_smooth_q_ms:.6f},{fp8_smooth_ms:.6f},{fp8_smooth_qv_ms:.6f},"
             f"{int8_error[0]:.6f},{int8_error[1]:.6f},{int8_error[2]:.6f},"
             f"{fp8_error[0]:.6f},{fp8_error[1]:.6f},{fp8_error[2]:.6f},"
+            f"{fp8_smooth_q_error[0]:.6f},{fp8_smooth_q_error[1]:.6f},"
+            f"{fp8_smooth_q_error[2]:.6f},"
             f"{fp8_smooth_error[0]:.6f},{fp8_smooth_error[1]:.6f},"
-            f"{fp8_smooth_error[2]:.6f}"
+            f"{fp8_smooth_error[2]:.6f},"
+            f"{fp8_smooth_qv_error[0]:.6f},{fp8_smooth_qv_error[1]:.6f},"
+            f"{fp8_smooth_qv_error[2]:.6f}"
         )
 
 

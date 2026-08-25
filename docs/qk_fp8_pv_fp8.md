@@ -421,35 +421,39 @@ max_relative_error = max(|output - reference|) / max(|reference|)
 
 The globally normalized mean and max definitions avoid unstable element-wise division when a reference element is close to zero.
 
-CSV columns `bf16_ms`, `int8_fp8_ms`, `fp8_fp8_ms`, and `fp8_fp8_smooth_v_ms` are the BF16 SDPA, INT8-QK/FP8-PV, FP8-QK/FP8-PV, and FP8-QK/FP8-PV + smooth-V latencies. Each path reports `_rel_l2`, `_mean_rel`, and `_max_rel` columns relative to BF16 SDPA.
+CSV columns report BF16 SDPA, INT8-QK/FP8-PV, plain FP8, FP8 + smooth-Q, FP8 + smooth-V, and FP8 + smooth-QV latency. Every quantized path also reports `_rel_l2`, `_mean_rel`, and `_max_rel` relative to BF16 SDPA.
 
-Quantization is performed before timing and is excluded. This compares the attention kernels themselves, not end-to-end high-level API latency. Close other GPU workloads and keep warmup enabled for stable results.
+Quantization and smoothing preprocessing are performed before timing and excluded. For smooth-Q this includes Q-mean reduction, centered quantization, and creation of `q_mean @ dequant(K).T`. The timed kernel still reads and adds that correction before softmax. This is kernel-only latency, not complete high-level API latency.
 
-The current CSV benchmark covers plain FP8 and FP8 + smooth-V attention kernels. It does not yet report smooth-Q end-to-end latency. Because smooth-Q adds a Triton Q-mean reduction, a Triton correction kernel, FP32 workspace allocation, and correction reads inside attention, its cost must be measured around the complete high-level API call rather than inferred from the plain FP8 kernel timing.
-
-For an end-to-end comparison including quantization and smoothing, time complete high-level calls with CUDA events. Warm them up first because the first FP8 call includes Triton JIT compilation.
+Use the end-to-end smooth table above to measure preprocessing and allocation costs. Keep warmup enabled because the first FP8 call includes Triton JIT compilation.
 
 Measured on the runtime-reported `NVIDIA GeForce RTX 5070` with `batch=1`, `heads=8`, `head_dim=128`, BF16 output, non-causal attention, and per-warp scales:
 
-| Sequence length | BF16 SDPA | INT8 QK / FP8 PV | FP8 QK / FP8 PV | FP8 QK / FP8 PV + smooth-V |
-| ---: | ---: | ---: | ---: | ---: |
-| 1024 | 0.1072 ms | 0.0408 ms | 0.0521 ms | 0.0522 ms |
-| 2048 | 0.3135 ms | 0.1169 ms | 0.1533 ms | 0.1534 ms |
-| 4096 | 1.2513 ms | 0.4530 ms | 0.5927 ms | 0.5928 ms |
+| Sequence length | BF16 SDPA | INT8 QK / FP8 PV | FP8 QK / FP8 PV | FP8 + smooth-Q | FP8 + smooth-V | FP8 + smooth-QV |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1024 | 0.1073 ms | 0.0410 ms | 0.0523 ms | 0.0592 ms | 0.0522 ms | 0.0594 ms |
+| 2048 | 0.3135 ms | 0.1167 ms | 0.1533 ms | 0.1801 ms | 0.1532 ms | 0.1797 ms |
+| 4096 | 1.2509 ms | 0.4529 ms | 0.5927 ms | 0.6675 ms | 0.5926 ms | 0.6723 ms |
 
 | Sequence length | Path | Relative L2 | Mean relative | Max relative |
 | ---: | :--- | ---: | ---: | ---: |
 | 1024 | INT8 QK / FP8 PV | 3.74% | 3.73% | 4.65% |
 | 1024 | FP8 QK / FP8 PV | 5.19% | 5.15% | 5.81% |
+| 1024 | FP8 QK / FP8 PV + smooth-Q | 5.20% | 5.15% | 6.59% |
 | 1024 | FP8 QK / FP8 PV + smooth-V | 5.21% | 5.16% | 5.81% |
+| 1024 | FP8 QK / FP8 PV + smooth-QV | 5.21% | 5.17% | 5.81% |
 | 2048 | INT8 QK / FP8 PV | 3.88% | 3.87% | 3.85% |
 | 2048 | FP8 QK / FP8 PV | 5.37% | 5.33% | 7.69% |
+| 2048 | FP8 QK / FP8 PV + smooth-Q | 5.37% | 5.33% | 6.92% |
 | 2048 | FP8 QK / FP8 PV + smooth-V | 5.40% | 5.37% | 8.56% |
+| 2048 | FP8 QK / FP8 PV + smooth-QV | 5.41% | 5.37% | 6.15% |
 | 4096 | INT8 QK / FP8 PV | 3.84% | 3.83% | 4.17% |
 | 4096 | FP8 QK / FP8 PV | 5.30% | 5.27% | 9.62% |
+| 4096 | FP8 QK / FP8 PV + smooth-Q | 5.29% | 5.26% | 7.69% |
 | 4096 | FP8 QK / FP8 PV + smooth-V | 5.35% | 5.32% | 9.62% |
+| 4096 | FP8 QK / FP8 PV + smooth-QV | 5.35% | 5.32% | 7.69% |
 
-For these zero-centered random inputs, smooth-V has no accuracy advantage because V already has a near-zero per-channel mean. Its purpose is to reduce FP8 quantization error when V contains a significant channel-wise offset. A separate biased-V correctness test (`v = torch.randn_like(q) + 3`) reduced relative L2 from approximately 0.47--0.53% to 0.20--0.29% in the tested D64 configurations.
+For these zero-centered random inputs, smooth-Q and smooth-V do not materially improve relative L2 because Q and V already have near-zero means. Smooth-Q reduces max-relative error at sequence lengths 2048 and 4096, but slightly increases it at 1024. The biased-input end-to-end table above shows the intended use case.
 
 A constant-V edge test with sequence lengths 193 and 256 verified mean restoration directly: for V equal to +3 or -2, the smooth-V output was finite and both mean and max absolute errors were exactly 0. The FP8 quantizer clamps a zero centered `absmax` to a small positive value to avoid division by zero.
 
