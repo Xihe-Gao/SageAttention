@@ -293,6 +293,35 @@ __device__ __forceinline__ void compute_int_qk(const smem_t<swizzle_mode, stride
   }
 }
 
+template <uint32_t num_warps_q, uint32_t num_warps_k, uint32_t num_tiles_q, uint32_t num_tiles_k, uint32_t num_tiles_qk_inner, SwizzleMode swizzle_mode, uint32_t stride, DataType DTypeQK>
+__device__ __forceinline__ void compute_int_qk(const smem_t<swizzle_mode, stride> &smem_Q, const smem_t<swizzle_mode, stride> &smem_K, float RS[][num_tiles_k][8], uint32_t &offset_Q, uint32_t &offset_K)
+{
+  static_assert(DTypeQK == DataType::kE4M3);
+  uint32_t RQ[num_tiles_q][4], RK[4];
+#pragma unroll
+  for (uint32_t iter = 0; iter < num_tiles_qk_inner; ++iter) {
+#pragma unroll
+    for (uint32_t fq = 0; fq < num_tiles_q; ++fq) {
+      smem_Q.ldmatrix_m8n8x4(offset_Q, RQ[fq]);
+      offset_Q = smem_Q.advance_offset_by_row<16>(offset_Q);
+    }
+    offset_Q = smem_Q.advance_offset_by_column<2>(offset_Q - num_tiles_q * 16 * stride, iter);
+#pragma unroll
+    for (uint32_t fk = 0; fk < num_tiles_k; ++fk) {
+      smem_K.ldmatrix_m8n8x4(offset_K, RK);
+      offset_K = smem_K.advance_offset_by_row<16>(offset_K);
+#pragma unroll
+      for (uint32_t fq = 0; fq < num_tiles_q; ++fq) {
+        if (iter == 0) mma::mma_sync_m16n16k32_row_col_f8f8f32<mma::MMAMode::kInit>(RS[fq][fk], RQ[fq], RK);
+        else mma::mma_sync_m16n16k32_row_col_f8f8f32<mma::MMAMode::kInplaceUpdate>(RS[fq][fk], RQ[fq], RK);
+      }
+    }
+    offset_K = smem_K.advance_offset_by_column<2>(offset_K - num_tiles_k * 16 * stride, iter);
+  }
+  offset_Q -= 2 * num_tiles_qk_inner;
+  offset_K -= 2 * num_tiles_qk_inner;
+}
+
 template <uint32_t num_tiles_q, uint32_t num_tiles_k, typename DTypeQKAccum>
 __device__ __forceinline__ void apply_causal_mask(const uint32_t &Q_idx_lane_base, const uint32_t &K_idx_lane_base, DTypeQKAccum RS[][num_tiles_k][8])
 {

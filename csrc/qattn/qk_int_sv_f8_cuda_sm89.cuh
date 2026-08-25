@@ -53,7 +53,8 @@ __global__ void qk_int_sv_f8_attn_kernel(int8_t *__restrict__ Q, int8_t *__restr
                       float sm_scale)
 {
   // compile time check
-  static_assert(DTypeQK == DataType::kInt8 || DTypeQK == DataType::kInt4, "DTypeQK must be int8 or int4");
+  static_assert(DTypeQK == DataType::kInt8 || DTypeQK == DataType::kInt4 || DTypeQK == DataType::kE4M3,
+                "DTypeQK must be int8, int4, or e4m3");
   static_assert(Q_GRAN == QuantGranularity::kPerBlock || Q_GRAN == QuantGranularity::kPerWarp || Q_GRAN == QuantGranularity::kPerThread, "Q_GRAN must be kPerBlock, kPerWarp or kPerThread");
   static_assert(K_GRAN == QuantGranularity::kPerBlock || K_GRAN == QuantGranularity::kPerWarp || K_GRAN == QuantGranularity::kPerThread, "K_GRAN must be kPerBlock, kPerWarp or kPerThread");
   static_assert(head_dim % 64 == 0, "head_dim must be a multiple of 64");
@@ -67,10 +68,10 @@ __global__ void qk_int_sv_f8_attn_kernel(int8_t *__restrict__ Q, int8_t *__restr
   constexpr uint32_t num_warps = num_warps_q * num_warps_k;
   constexpr uint32_t num_tiles_q = WARP_Q / MMA_QK_M;
   constexpr uint32_t num_tiles_k = WARP_K / MMA_QK_N;
-  constexpr uint32_t num_tiles_qk_inner = (DTypeQK == DataType::kInt8) ? (head_dim / MMA_QK_K) : (head_dim / 2 / MMA_QK_K);
+  constexpr uint32_t num_tiles_qk_inner = (DTypeQK == DataType::kInt4) ? (head_dim / 2 / MMA_QK_K) : (head_dim / MMA_QK_K);
   constexpr uint32_t num_tiles_v = head_dim / MMA_SV_N;
 
-  constexpr uint32_t QK_SMEM_STRIDE = (DTypeQK == DataType::kInt8) ? (head_dim) : (head_dim / 2);
+  constexpr uint32_t QK_SMEM_STRIDE = (DTypeQK == DataType::kInt4) ? (head_dim / 2) : head_dim;
   constexpr uint32_t O_SMEM_STRIDE = head_dim;
   //                       for fp16: head_dim
   constexpr uint32_t V_SMEM_STRIDE = CTA_K;
@@ -90,7 +91,8 @@ __global__ void qk_int_sv_f8_attn_kernel(int8_t *__restrict__ Q, int8_t *__restr
   sm_scale *= math::log2e;
 
   // RS holds the fragment of S
-  int32_t RS[num_tiles_q][num_tiles_k][8];
+  using DTypeQKAccum = typename std::conditional<DTypeQK == DataType::kE4M3, float, int32_t>::type;
+  DTypeQKAccum RS[num_tiles_q][num_tiles_k][8];
   DTypeSVAccum RO[num_tiles_q][num_tiles_v][8];
   float m[num_tiles_q][2]; // max
   float d[num_tiles_q][2]; // denominator
@@ -295,7 +297,8 @@ __global__ void qk_int_sv_f8_attn_kernel(int8_t *__restrict__ Q, int8_t *__restr
 #pragma unroll
         for (uint32_t k = 0; k < 8; k++)
         {
-          RS_f32[fq][fk][k] = __int2float_rz(RS[fq][fk][k]);
+          if constexpr (DTypeQK == DataType::kE4M3) RS_f32[fq][fk][k] = RS[fq][fk][k];
+          else RS_f32[fq][fk][k] = __int2float_rz(RS[fq][fk][k]);
         }
       }
     }
@@ -398,7 +401,8 @@ __global__ void qk_int_sv_f8_attn_kernel(int8_t *__restrict__ Q, int8_t *__restr
 #pragma unroll
         for (uint32_t k = 0; k < 8; k++)
         {
-          RS_f32[fq][fk][k] = __int2float_rz(RS[fq][fk][k]) * dequant_scale;
+          if constexpr (DTypeQK == DataType::kE4M3) RS_f32[fq][fk][k] = RS[fq][fk][k] * dequant_scale;
+          else RS_f32[fq][fk][k] = __int2float_rz(RS[fq][fk][k]) * dequant_scale;
         }
       }
     }
@@ -505,7 +509,8 @@ __global__ void qk_int_sv_f8_attn_kernel(int8_t *__restrict__ Q, int8_t *__restr
 #pragma unroll
         for (uint32_t k = 0; k < 8; k++)
         {
-          RS_f32[fq][fk][k] = __int2float_rz(RS[fq][fk][k]) * dequant_scale;
+          if constexpr (DTypeQK == DataType::kE4M3) RS_f32[fq][fk][k] = RS[fq][fk][k] * dequant_scale;
+          else RS_f32[fq][fk][k] = __int2float_rz(RS[fq][fk][k]) * dequant_scale;
         }
       }
     }
