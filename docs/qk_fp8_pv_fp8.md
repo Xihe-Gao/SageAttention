@@ -6,6 +6,38 @@
 
 The generic `sageattn` dispatcher does not select this experimental path automatically. Use `sageattn_qk_fp8_pv_fp8_cuda` for automatic Triton Q/K quantization, or call the low-level operator with pre-quantized tensors.
 
+## Build
+
+Requirements are PyTorch with Triton, a supported NVIDIA GPU, and CUDA Toolkit 12.4+ for SM89 or CUDA Toolkit 12.8+ for SM120. RTX 5070 Ti has compute capability 12.0 and is built as `sm_120a`.
+
+From the repository root:
+
+```bash
+python setup.py build_ext --inplace
+```
+
+`setup.py` normally detects the visible GPU. To explicitly target RTX 5070 Ti / SM120:
+
+```bash
+TORCH_CUDA_ARCH_LIST=12.0 python setup.py build_ext --inplace
+```
+
+If CUDA headers installed in the Python environment are not discovered, add their include directory. The development environment used:
+
+```bash
+CPATH=/venv/main/lib/python3.12/site-packages/nvidia/cu13/include \
+TORCH_CUDA_ARCH_LIST=12.0 \
+python setup.py build_ext --inplace
+```
+
+`CPATH` is environment-dependent and should be omitted when headers are already discoverable. A successful SM120 build reports `Target compute capabilities: {'12.0'}` and `arch=compute_120a,code=sm_120a`.
+
+Verify the build and exported API:
+
+```bash
+python -c "import torch; from sageattention import sageattn_qk_fp8_pv_fp8_cuda; print(torch.cuda.get_device_name(), torch.cuda.get_device_capability())"
+```
+
 ## Supported configurations
 
 - CUDA compute capability: SM89+
@@ -57,8 +89,15 @@ The dequantization convention is `original = quantized * scale`. E4M3 quantizati
 
 ## High-level interface
 
+The recommended interface accepts ordinary FP16 or BF16 tensors and invokes Triton Q/K quantization plus the CUDA attention kernel internally:
+
 ```python
+import torch
 from sageattention import sageattn_qk_fp8_pv_fp8_cuda
+
+q = torch.randn(1, 8, 1024, 128, device="cuda", dtype=torch.bfloat16)
+k = torch.randn_like(q)
+v = torch.randn_like(q)
 
 out = sageattn_qk_fp8_pv_fp8_cuda(
     q, k, v,
@@ -68,9 +107,13 @@ out = sageattn_qk_fp8_pv_fp8_cuda(
     smooth_k=True,
     smooth_v=True,
 )
+
+print(out.shape, out.dtype)
 ```
 
 Q is quantized per 32 rows and K per 64 rows by Triton. `smooth_k=True` fuses K mean subtraction into that Triton kernel. V continues to use the existing per-channel CUDA FP8 quantizer; `smooth_v=True` subtracts the V mean during quantization and restores it in the attention CUDA kernel. The initial high-level implementation supports only `qk_quant_gran="per_warp"` and `pv_accum_dtype="fp32"`.
+
+Use `tensor_layout="NHD"` for `[batch, sequence, heads, head_dim]`, `is_causal=True` for causal self-attention, and `return_lse=True` to return `(output, lse)`. The generic `sageattn(...)` dispatcher does not select this experimental path automatically.
 
 ## Operator interface
 
@@ -100,12 +143,47 @@ Integer options:
 
 The operator writes attention output into `output` and returns an empty tensor unless `return_lse=1`.
 
+## Correctness test against BF16 SDPA
+
+This smoke test covers Triton FP8 Q/K quantization, `smooth_k`, `smooth_v`, and the CUDA kernel:
+
+```bash
+python - <<'PY'
+import torch
+import torch.nn.functional as F
+from sageattention import sageattn_qk_fp8_pv_fp8_cuda
+
+torch.manual_seed(1234)
+q = torch.randn(1, 8, 1024, 128, device="cuda", dtype=torch.bfloat16)
+k = torch.randn_like(q)
+v = torch.randn_like(q)
+reference = F.scaled_dot_product_attention(q, k, v)
+output = sageattn_qk_fp8_pv_fp8_cuda(
+    q, k, v, tensor_layout="HND", pv_accum_dtype="fp32",
+    smooth_k=True, smooth_v=True,
+)
+relative_l2 = (output.float() - reference.float()).norm() / reference.float().norm()
+print(f"relative L2: {relative_l2.item():.6%}")
+assert torch.isfinite(output).all()
+assert relative_l2 < 0.10
+PY
+```
+
+The 10% assertion is a broad smoke-test threshold, not an accuracy guarantee; error varies with input distribution and shape.
+
 ## Benchmark
 
-Run the BF16 reference, INT8-QK/FP8-PV, and FP8-QK/FP8-PV comparison with:
+Run the BF16 reference, INT8-QK/FP8-PV, and FP8-QK/FP8-PV kernel comparison from the repository root:
 
 ```bash
 python bench/bench_qk_fp8_pv_fp8.py --seq-len 1024 2048 4096
+```
+
+Additional examples:
+
+```bash
+python bench/bench_qk_fp8_pv_fp8.py --seq-len 1024 2048 --head-dim 128 --causal
+python bench/bench_qk_fp8_pv_fp8.py --seq-len 4096 --warmup 50 --repeats 200
 ```
 
 The benchmark reports kernel latency and relative L2 error:
@@ -114,9 +192,13 @@ The benchmark reports kernel latency and relative L2 error:
 relative_l2 = ||output - bf16_reference||_2 / ||bf16_reference||_2
 ```
 
-Quantization time is excluded.
+CSV columns `bf16_ms`, `int8_fp8_ms`, and `fp8_fp8_ms` are the BF16 SDPA, INT8-QK/FP8-PV, and FP8-QK/FP8-PV latencies. `int8_rel_l2` and `fp8_rel_l2` are errors relative to BF16 SDPA.
 
-Measured on an RTX 5070 with `batch=1`, `heads=8`, `head_dim=128`, BF16 output, non-causal attention, and per-warp scales:
+Quantization is performed before timing and is excluded. This compares the attention kernels themselves, not end-to-end high-level API latency. Close other GPU workloads and keep warmup enabled for stable results.
+
+For an end-to-end comparison including quantization and smoothing, time complete high-level calls with CUDA events. Warm them up first because the first FP8 call includes Triton JIT compilation.
+
+Measured on an RTX 5070 Ti with `batch=1`, `heads=8`, `head_dim=128`, BF16 output, non-causal attention, and per-warp scales:
 
 | Sequence length | BF16 SDPA | INT8 QK / FP8 PV | FP8 QK / FP8 PV | INT8 relative L2 | FP8 relative L2 |
 | ---: | ---: | ---: | ---: | ---: | ---: |
