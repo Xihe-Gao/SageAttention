@@ -6,21 +6,39 @@
 
 The generic `sageattn` dispatcher does not select this experimental path automatically. Use `sageattn_qk_fp8_pv_fp8_cuda` for automatic Triton Q/K quantization, or call the low-level operator with pre-quantized tensors.
 
-## Build
+## Quick start
 
-Requirements are PyTorch with Triton, a supported NVIDIA GPU, and CUDA Toolkit 12.4+ for SM89 or CUDA Toolkit 12.8+ for SM120. RTX 5070 Ti has compute capability 12.0 and is built as `sm_120a`.
-
-From the repository root:
+For an RTX 50-series GPU, first verify the device and compute capability:
 
 ```bash
+python - <<'PY'
+import torch
+print("GPU:", torch.cuda.get_device_name())
+print("compute capability:", torch.cuda.get_device_capability())
+print("PyTorch CUDA:", torch.version.cuda)
+PY
+```
+
+A compute capability of `(12, 0)` is SM120. Build the extension, then call the explicit FP8 API; the generic `sageattn(...)` dispatcher does not select it automatically.
+
+## Build
+
+Requirements are PyTorch with Triton, a supported NVIDIA GPU, and CUDA Toolkit 12.4+ for SM89 or CUDA Toolkit 12.8+ for SM120. RTX 5070-series Blackwell devices with compute capability 12.0 are built as `sm_120a`; use the verification command above rather than relying only on the product name.
+
+From the repository root, use the same Python environment in which PyTorch is installed:
+
+```bash
+cd /path/to/SageAttention
 python setup.py build_ext --inplace
 ```
 
-`setup.py` normally detects the visible GPU. To explicitly target RTX 5070 Ti / SM120:
+For SM120, the recommended explicit command is:
 
 ```bash
 TORCH_CUDA_ARCH_LIST=12.0 python setup.py build_ext --inplace
 ```
+
+If `TORCH_CUDA_ARCH_LIST` is omitted, `setup.py` detects visible GPUs. Setting it explicitly is preferable when building for a known deployment target or when multiple GPU generations are visible.
 
 If CUDA headers installed in the Python environment are not discovered, add their include directory. The development environment used:
 
@@ -38,10 +56,20 @@ Verify the build and exported API:
 python -c "import torch; from sageattention import sageattn_qk_fp8_pv_fp8_cuda; print(torch.cuda.get_device_name(), torch.cuda.get_device_capability())"
 ```
 
+After changing any file under `csrc/`, rebuild with the same command. After changing only Python or Markdown files, a CUDA rebuild is not required. The first call with `smooth_q=True` also triggers Triton JIT compilation; this is separate from `setup.py build_ext`.
+
+Common build failures:
+
+- `No target compute capabilities`: set `TORCH_CUDA_ARCH_LIST=12.0`.
+- CUDA headers not found: set the environment-specific `CPATH` shown above.
+- SM120 rejected by NVCC: use CUDA Toolkit 12.8 or newer.
+- Import resolves to an installed package instead of this checkout: run commands from the repository root or install this checkout in the active environment.
+
 ## Supported configurations
 
 - CUDA compute capability: SM89+
-- Q, K, V dtype: `torch.float8_e4m3fn`
+- High-level API input Q, K, V dtype: `torch.float16` or `torch.bfloat16`
+- Low-level operator Q, K, V dtype: `torch.float8_e4m3fn`
 - Output dtype: `torch.float16` or `torch.bfloat16`
 - Head dimension: 64 or 128
 - Tensor layouts: NHD and HND
@@ -92,6 +120,21 @@ The dequantization convention is `original = quantized * scale`. E4M3 quantizati
 The recommended interface accepts ordinary FP16 or BF16 tensors and invokes Triton Q/K quantization plus the CUDA attention kernel internally:
 
 ```python
+sageattn_qk_fp8_pv_fp8_cuda(
+    q, k, v,
+    tensor_layout="HND",
+    is_causal=False,
+    qk_quant_gran="per_warp",
+    sm_scale=None,
+    pv_accum_dtype="fp32",
+    smooth_k=True,
+    smooth_q=False,
+    smooth_v=False,
+    return_lse=False,
+)
+```
+
+```python
 import torch
 from sageattention import sageattn_qk_fp8_pv_fp8_cuda
 
@@ -117,6 +160,44 @@ Q is quantized per 32 rows and K per 64 rows by Triton. `smooth_q=True` subtract
 Use `tensor_layout="NHD"` for `[batch, sequence, heads, head_dim]`, `is_causal=True` for causal self-attention, and `return_lse=True` to return `(output, lse)`. The generic `sageattn(...)` dispatcher does not select this experimental path automatically.
 
 `smooth_q` can be combined independently with `smooth_k` and `smooth_v`. It uses additional FP32 workspace of `batch * q_heads * kv_len` elements and adds one Triton correction kernel plus correction-vector reads in the CUDA attention kernel. It does not allocate an `Nq * Nk` matrix.
+
+### Smooth options
+
+| Option | Default | Operation | Correction point | Recommended use |
+| :--- | :---: | :--- | :--- | :--- |
+| `smooth_q` | `False` | Subtract per-head Q sequence mean before FP8 quantization | Add `q_mean @ dequant(K).T` to logits before mask and softmax | Enable when Q has a significant channel-wise offset |
+| `smooth_k` | `True` | Subtract per-head K sequence mean before FP8 quantization | Output needs no correction because softmax is unchanged; returned LSE is corrected | Generally keep enabled |
+| `smooth_v` | `False` | Subtract per-channel V sequence mean before FP8 quantization | Add `v_mean` to the attention output after V scale restoration | Enable when V has a significant channel-wise offset |
+
+Common configurations:
+
+```python
+# Recommended baseline
+out = sageattn_qk_fp8_pv_fp8_cuda(
+    q, k, v, smooth_q=False, smooth_k=True, smooth_v=False,
+    pv_accum_dtype="fp32",
+)
+
+# Q has a large offset
+out = sageattn_qk_fp8_pv_fp8_cuda(
+    q, k, v, smooth_q=True, smooth_k=True, smooth_v=False,
+    pv_accum_dtype="fp32",
+)
+
+# V has a large offset
+out = sageattn_qk_fp8_pv_fp8_cuda(
+    q, k, v, smooth_q=False, smooth_k=True, smooth_v=True,
+    pv_accum_dtype="fp32",
+)
+
+# Both Q and V have large offsets
+out = sageattn_qk_fp8_pv_fp8_cuda(
+    q, k, v, smooth_q=True, smooth_k=True, smooth_v=True,
+    pv_accum_dtype="fp32",
+)
+```
+
+All four combinations use `qk_quant_gran="per_warp"`; the current high-level FP8 path rejects other granularities and accumulation modes. `smooth_q` and `smooth_v` are data-dependent accuracy options, so enabling both is not automatically more accurate for zero-centered inputs.
 
 ## Operator interface
 
@@ -163,7 +244,7 @@ v = torch.randn_like(q)
 reference = F.scaled_dot_product_attention(q, k, v)
 output = sageattn_qk_fp8_pv_fp8_cuda(
     q, k, v, tensor_layout="HND", pv_accum_dtype="fp32",
-    smooth_q=True,     smooth_k=True, smooth_v=True,
+    smooth_q=True, smooth_k=True, smooth_v=True,
 )
 relative_l2 = (output.float() - reference.float()).norm() / reference.float().norm()
 print(f"relative L2: {relative_l2.item():.6%}")
@@ -212,6 +293,8 @@ The globally normalized mean and max definitions avoid unstable element-wise div
 CSV columns `bf16_ms`, `int8_fp8_ms`, `fp8_fp8_ms`, and `fp8_fp8_smooth_v_ms` are the BF16 SDPA, INT8-QK/FP8-PV, FP8-QK/FP8-PV, and FP8-QK/FP8-PV + smooth-V latencies. Each path reports `_rel_l2`, `_mean_rel`, and `_max_rel` columns relative to BF16 SDPA.
 
 Quantization is performed before timing and is excluded. This compares the attention kernels themselves, not end-to-end high-level API latency. Close other GPU workloads and keep warmup enabled for stable results.
+
+The current CSV benchmark covers plain FP8 and FP8 + smooth-V attention kernels. It does not yet report smooth-Q end-to-end latency. Because smooth-Q adds a Triton Q-mean reduction, a Triton correction kernel, FP32 workspace allocation, and correction reads inside attention, its cost must be measured around the complete high-level API call rather than inferred from the plain FP8 kernel timing.
 
 For an end-to-end comparison including quantization and smoothing, time complete high-level calls with CUDA events. Warm them up first because the first FP8 call includes Triton JIT compilation.
 
