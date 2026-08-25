@@ -291,9 +291,48 @@ smoothed = sageattn_qk_fp8_pv_fp8_cuda(q, k, v, smooth_q=True)
 
 On tested D64 biased-Q inputs (`Q = random + 3`), smooth-Q reduced relative L2 from approximately 7.9--9.4% to 5.8--7.2%. On D128 causal GQA with smooth-Q, smooth-K, and smooth-V, relative L2 was approximately 2.08%; HND and NHD results matched.
 
-## Benchmark
+## End-to-end smooth comparison
 
-Run the BF16 reference, INT8-QK/FP8-PV, and FP8-QK/FP8-PV kernel comparison from the repository root:
+Use the dedicated script to compare all runtime smooth configurations through the high-level API:
+
+```bash
+# Zero-centered Q and V
+python bench/bench_qk_fp8_smooth.py --seq-len 1024 2048 4096
+
+# Q and V with channel-wise offsets, where smoothing is expected to help
+python bench/bench_qk_fp8_smooth.py \
+    --seq-len 1024 2048 4096 \
+    --q-offset 3 \
+    --v-offset 3
+
+# Causal comparison
+python bench/bench_qk_fp8_smooth.py \
+    --seq-len 1024 2048 \
+    --causal \
+    --q-offset 3 \
+    --v-offset 3
+```
+
+The script compares four paths:
+
+- `fp8`: `smooth_q=False`, `smooth_k=True`, `smooth_v=False`
+- `fp8_smooth_q`: `smooth_q=True`, `smooth_k=True`, `smooth_v=False`
+- `fp8_smooth_v`: `smooth_q=False`, `smooth_k=True`, `smooth_v=True`
+- `fp8_smooth_qv`: `smooth_q=True`, `smooth_k=True`, `smooth_v=True`
+
+Its CSV output is:
+
+```text
+seq_len,path,e2e_ms,relative_l2,mean_relative,max_relative
+```
+
+`e2e_ms` times the complete high-level call, including Q/K/V quantization, Q-mean reduction, correction generation, temporary output/workspace allocation, and the CUDA attention kernel. Input creation and BF16 reference computation are outside the timed region. Triton JIT compilation occurs during warmup and is excluded from measured repetitions.
+
+Use `--warmup` and `--repeats` to control timing stability. Use `--q-offset` and `--v-offset` to test whether smoothing helps distributions resembling the target model; zero-centered random inputs often show little benefit.
+
+## Kernel-only benchmark
+
+Run the BF16 reference, INT8-QK/FP8-PV, and FP8-QK/FP8-PV kernel-only comparison from the repository root:
 
 ```bash
 python bench/bench_qk_fp8_pv_fp8.py --seq-len 1024 2048 4096
