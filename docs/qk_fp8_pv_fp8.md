@@ -21,6 +21,8 @@ PY
 
 A compute capability of `(12, 0)` is SM120. Build the extension, then call the explicit FP8 API; the generic `sageattn(...)` dispatcher does not select it automatically.
 
+> **Build first, choose smooth options at runtime.** `smooth_q`, `smooth_k`, and `smooth_v` are Python function arguments, not build flags. Do not configure them before compilation. One compiled extension supports every smooth combination.
+
 ## Build
 
 Requirements are PyTorch with Triton, a supported NVIDIA GPU, and CUDA Toolkit 12.4+ for SM89 or CUDA Toolkit 12.8+ for SM120. RTX 5070-series Blackwell devices with compute capability 12.0 are built as `sm_120a`; use the verification command above rather than relying only on the product name.
@@ -57,6 +59,30 @@ python -c "import torch; from sageattention import sageattn_qk_fp8_pv_fp8_cuda; 
 ```
 
 After changing any file under `csrc/`, rebuild with the same command. After changing only Python or Markdown files, a CUDA rebuild is not required. The first call with `smooth_q=True` also triggers Triton JIT compilation; this is separate from `setup.py build_ext`.
+
+The required order is:
+
+1. Compile the CUDA extension once.
+2. Import `sageattn_qk_fp8_pv_fp8_cuda`.
+3. Select smooth options in each function call.
+
+For example, no rebuild is needed between these calls:
+
+```python
+baseline = sageattn_qk_fp8_pv_fp8_cuda(
+    q, k, v, smooth_q=False, smooth_k=True, smooth_v=False,
+)
+
+smooth_q_output = sageattn_qk_fp8_pv_fp8_cuda(
+    q, k, v, smooth_q=True, smooth_k=True, smooth_v=False,
+)
+
+smooth_qv_output = sageattn_qk_fp8_pv_fp8_cuda(
+    q, k, v, smooth_q=True, smooth_k=True, smooth_v=True,
+)
+```
+
+Changing smooth values does not rebuild CUDA. On the first `smooth_q=True` call, Triton automatically JIT-compiles the Q-mean and correction kernels; later calls reuse the Triton cache. This runtime JIT step is not the same as rebuilding the CUDA extension.
 
 Common build failures:
 
