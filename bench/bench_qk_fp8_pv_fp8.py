@@ -1,0 +1,113 @@
+import argparse
+import torch
+import torch.nn.functional as F
+
+from sageattention import _qattn_sm89 as qattn
+from sageattention.quant import per_channel_fp8, per_warp_int8
+
+
+def quantize_fp8_per_rows(x: torch.Tensor, rows: int):
+    """Quantize NHD input to E4M3 with one scale per row group."""
+    batch, seq_len, heads, head_dim = x.shape
+    if seq_len % rows:
+        raise ValueError(f"sequence length must be divisible by {rows}")
+    x_hnd = x.transpose(1, 2).contiguous().float()
+    blocks = x_hnd.reshape(batch, heads, seq_len // rows, rows, head_dim)
+    scale = blocks.abs().amax(dim=(-1, -2)).clamp_min(1e-12) / 448.0
+    quantized = (blocks / scale[..., None, None]).clamp(-448, 448)
+    quantized = quantized.to(torch.float8_e4m3fn)
+    return quantized.reshape(batch, heads, seq_len, head_dim).transpose(1, 2).contiguous(), scale
+
+
+def relative_l2(output: torch.Tensor, reference: torch.Tensor):
+    error = output.float() - reference.float()
+    return (error.norm() / reference.float().norm()).item()
+
+
+def benchmark(fn, args, warmup: int, repeats: int):
+    for _ in range(warmup):
+        fn(*args)
+    torch.cuda.synchronize()
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record()
+    for _ in range(repeats):
+        fn(*args)
+    end.record()
+    torch.cuda.synchronize()
+    return start.elapsed_time(end) / repeats
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--num-heads", type=int, default=8)
+    parser.add_argument("--head-dim", type=int, default=128, choices=[64, 128])
+    parser.add_argument("--seq-len", type=int, nargs="+", default=[1024, 2048, 4096])
+    parser.add_argument("--causal", action="store_true")
+    parser.add_argument("--warmup", type=int, default=20)
+    parser.add_argument("--repeats", type=int, default=100)
+    args = parser.parse_args()
+
+    torch.manual_seed(1234)
+    torch.cuda.manual_seed_all(1234)
+    print(f"GPU: {torch.cuda.get_device_name()}")
+    print("seq_len,bf16_ms,int8_fp8_ms,fp8_fp8_ms,int8_rel_l2,fp8_rel_l2")
+
+    for seq_len in args.seq_len:
+        if seq_len % 64:
+            raise ValueError("sequence length must be divisible by 64")
+        shape = (args.batch_size, seq_len, args.num_heads, args.head_dim)
+        q = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+        k = torch.randn_like(q)
+        v = torch.randn_like(q)
+        sm_scale = args.head_dim ** -0.5
+
+        def bf16_attention():
+            return F.scaled_dot_product_attention(
+                q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+                is_causal=args.causal, scale=sm_scale,
+            ).transpose(1, 2)
+
+        reference = bf16_attention()
+        q_int8, q_scale_i, k_int8, k_scale_i = per_warp_int8(
+            q, k, tensor_layout="NHD", BLKQ=128, WARPQ=32, BLKK=64,
+        )
+        q_fp8, q_scale_f = quantize_fp8_per_rows(q, 32)
+        k_fp8, k_scale_f = quantize_fp8_per_rows(k, 64)
+        v_fp8, v_scale, _ = per_channel_fp8(
+            v, tensor_layout="NHD", scale_max=448.0, smooth_v=False,
+        )
+        output_i = torch.empty_like(q)
+        output_f = torch.empty_like(q)
+        common = (v_fp8, v_scale, 0, int(args.causal), 2, sm_scale, 0)
+        int8_args = (
+            q_int8, k_int8, common[0], output_i, q_scale_i, k_scale_i,
+            common[1], *common[2:],
+        )
+        fp8_args = (
+            q_fp8, k_fp8, common[0], output_f, q_scale_f, k_scale_f,
+            common[1], *common[2:],
+        )
+        qattn.qk_int8_sv_f8_accum_f32_fuse_v_scale_attn(*int8_args)
+        qattn.qk_fp8_sv_f8_accum_f32_fuse_v_scale_attn(*fp8_args)
+        torch.cuda.synchronize()
+
+        bf16_ms = benchmark(lambda: bf16_attention(), (), args.warmup, args.repeats)
+        int8_ms = benchmark(
+            qattn.qk_int8_sv_f8_accum_f32_fuse_v_scale_attn,
+            int8_args, args.warmup, args.repeats,
+        )
+        fp8_ms = benchmark(
+            qattn.qk_fp8_sv_f8_accum_f32_fuse_v_scale_attn,
+            fp8_args, args.warmup, args.repeats,
+        )
+        print(
+            f"{seq_len},{bf16_ms:.6f},{int8_ms:.6f},{fp8_ms:.6f},"
+            f"{relative_l2(output_i, reference):.6f},"
+            f"{relative_l2(output_f, reference):.6f}"
+        )
+
+
+if __name__ == "__main__":
+    main()

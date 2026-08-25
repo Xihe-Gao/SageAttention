@@ -20,6 +20,9 @@ Some kernels support passing the following arguments:
 
 Example usage:
 ```bash
+# compare BF16, INT8 QK/FP8 PV, and FP8 QK/FP8 PV
+python bench_qk_fp8_pv_fp8.py --seq-len 1024 2048 4096
+
 # on RTX 4090
 python bench_qk_int8_pv_fp8_cuda.py --pv_accum_dtype fp32+fp16 --quant_gran per_warp
 

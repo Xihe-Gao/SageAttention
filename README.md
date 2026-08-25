@@ -114,6 +114,7 @@ attn_output = sageattn(q, k, v, tensor_layout="HND", is_causal=False)
 + `sageattn_qk_int8_pv_fp16_cuda`: INT8 quantization for $QK^\top$ and FP16 for $PV$ using CUDA backend.
 + `sageattn_qk_int8_pv_fp8_cuda`: INT8 quantization for $QK^\top$ and FP8 for $PV$ using CUDA backend. (Note that setting `pv_accum_dtype=fp32+fp16` corresponds to SageAttention2++.)
 + `sageattn_qk_int8_pv_fp8_cuda_sm90`: INT8 quantization for $QK^\top$ and FP8 for $PV$ using CUDA backend, specifically optimized for Hopper GPUs.
++ `qk_fp8_pv_fp8`: Experimental low-level CUDA kernel using E4M3 for both $QK^\top$ and $PV$ with FP32 accumulation. See [FP8 QK / FP8 PV Kernel](#fp8-qk--fp8-pv-kernel).
 + `sageattn_varlen`: INT8 quantization for $QK^\top$ and FP16 for $PV$ using Triton backend. Support for varying sequence lengths within the same batch.
 
 For optimal speed and accuracy performance on custom devices and models, we strongly recommend referring to the [this file](./sageattention/core.py) for detailed guidance.
@@ -217,3 +218,24 @@ We provide a benchmarking script to compare the speed of different kernels inclu
   year={2025}
 }
 ```
+
+## FP8 QK / FP8 PV Kernel
+
+`qk_fp8_pv_fp8` is an experimental low-level SM89+ CUDA operator. Unlike the high-level `sageattn_*` APIs, it expects pre-quantized tensors and explicit scales.
+
+- `query`, `key`, and `value` use `torch.float8_e4m3fn`.
+- Output may use FP16 or BF16.
+- Head dimension must be 64 or 128.
+- Both NHD and HND layouts, causal masking, and optional LSE are supported.
+- With per-warp quantization, Q uses one scale per 32 tokens and K uses one scale per 64 tokens. V uses one FP32 scale per channel.
+- V must use the transposed, padded layout produced by `per_channel_fp8`. Sequence length is padded to a multiple of 64.
+
+The operator is available as `sageattention.sm89_compile.qk_fp8_pv_fp8`. The benchmark calls the underlying CUDA binding directly so dispatch overhead is excluded.
+
+Run the reproducible comparison with:
+
+```bash
+python bench/bench_qk_fp8_pv_fp8.py --seq-len 1024 2048 4096
+```
+
+Reported latency excludes quantization. On RTX 5070 (SM120), the current FP8-QK path is experimental and was 27--32% slower than INT8-QK in the tested shapes because it reuses the SM89 MMA pipeline and has higher FP32 accumulator register pressure.
