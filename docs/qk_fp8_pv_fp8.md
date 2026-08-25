@@ -192,19 +192,21 @@ The benchmark reports kernel latency and relative L2 error:
 relative_l2 = ||output - bf16_reference||_2 / ||bf16_reference||_2
 ```
 
-CSV columns `bf16_ms`, `int8_fp8_ms`, and `fp8_fp8_ms` are the BF16 SDPA, INT8-QK/FP8-PV, and FP8-QK/FP8-PV latencies. `int8_rel_l2` and `fp8_rel_l2` are errors relative to BF16 SDPA.
+CSV columns `bf16_ms`, `int8_fp8_ms`, `fp8_fp8_ms`, and `fp8_fp8_smooth_v_ms` are the BF16 SDPA, INT8-QK/FP8-PV, FP8-QK/FP8-PV, and FP8-QK/FP8-PV + smooth-V latencies. `int8_rel_l2`, `fp8_rel_l2`, and `fp8_smooth_v_rel_l2` are errors relative to BF16 SDPA.
 
 Quantization is performed before timing and is excluded. This compares the attention kernels themselves, not end-to-end high-level API latency. Close other GPU workloads and keep warmup enabled for stable results.
 
 For an end-to-end comparison including quantization and smoothing, time complete high-level calls with CUDA events. Warm them up first because the first FP8 call includes Triton JIT compilation.
 
-Measured on an RTX 5070 Ti with `batch=1`, `heads=8`, `head_dim=128`, BF16 output, non-causal attention, and per-warp scales:
+Measured on the runtime-reported `NVIDIA GeForce RTX 5070` with `batch=1`, `heads=8`, `head_dim=128`, BF16 output, non-causal attention, and per-warp scales:
 
-| Sequence length | BF16 SDPA | INT8 QK / FP8 PV | FP8 QK / FP8 PV | INT8 relative L2 | FP8 relative L2 |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 1024 | 0.1079 ms | 0.0411 ms | 0.0522 ms | 3.74% | 5.19% |
-| 2048 | 0.3134 ms | 0.1168 ms | 0.1510 ms | 3.88% | 5.37% |
-| 4096 | 1.2495 ms | 0.4527 ms | 0.5953 ms | 3.84% | 5.30% |
+| Sequence length | BF16 SDPA | INT8 QK / FP8 PV | FP8 QK / FP8 PV | FP8 QK / FP8 PV + smooth-V | INT8 relative L2 | FP8 relative L2 | FP8 smooth-V relative L2 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1024 | 0.1076 ms | 0.0410 ms | 0.0524 ms | 0.0522 ms | 3.74% | 5.19% | 5.21% |
+| 2048 | 0.3141 ms | 0.1179 ms | 0.1534 ms | 0.1533 ms | 3.88% | 5.37% | 5.40% |
+| 4096 | 1.2529 ms | 0.4541 ms | 0.5953 ms | 0.5953 ms | 3.84% | 5.30% | 5.35% |
+
+For these zero-centered random inputs, smooth-V has no accuracy advantage because V already has a near-zero per-channel mean. Its purpose is to reduce FP8 quantization error when V contains a significant channel-wise offset. A separate biased-V correctness test (`v = torch.randn_like(q) + 3`) reduced relative L2 from approximately 0.47--0.53% to 0.20--0.29% in the tested D64 configurations.
 
 ## Known limitations
 
