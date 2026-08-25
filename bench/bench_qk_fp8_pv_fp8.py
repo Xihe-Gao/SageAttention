@@ -9,14 +9,18 @@ from sageattention.quant import per_channel_fp8, per_warp_int8
 def quantize_fp8_per_rows(x: torch.Tensor, rows: int):
     """Quantize NHD input to E4M3 with one scale per row group."""
     batch, seq_len, heads, head_dim = x.shape
-    if seq_len % rows:
-        raise ValueError(f"sequence length must be divisible by {rows}")
+    # The Q-scale ABI reserves four 32-row groups per 128-row CTA.
+    # K reserves one 64-row group per 64-row CTA.
+    tile_rows = 128 if rows == 32 else 64
+    padded_len = (seq_len + tile_rows - 1) // tile_rows * tile_rows
     x_hnd = x.transpose(1, 2).contiguous().float()
-    blocks = x_hnd.reshape(batch, heads, seq_len // rows, rows, head_dim)
+    x_hnd = torch.nn.functional.pad(x_hnd, (0, 0, 0, padded_len - seq_len))
+    blocks = x_hnd.reshape(batch, heads, padded_len // rows, rows, head_dim)
     scale = blocks.abs().amax(dim=(-1, -2)).clamp_min(1e-12) / 448.0
     quantized = (blocks / scale[..., None, None]).clamp(-448, 448)
     quantized = quantized.to(torch.float8_e4m3fn)
-    return quantized.reshape(batch, heads, seq_len, head_dim).transpose(1, 2).contiguous(), scale
+    quantized = quantized.reshape(batch, heads, padded_len, head_dim)[:, :, :seq_len]
+    return quantized.transpose(1, 2).contiguous(), scale
 
 
 def relative_l2(output: torch.Tensor, reference: torch.Tensor):
@@ -55,8 +59,6 @@ def main():
     print("seq_len,bf16_ms,int8_fp8_ms,fp8_fp8_ms,int8_rel_l2,fp8_rel_l2")
 
     for seq_len in args.seq_len:
-        if seq_len % 64:
-            raise ValueError("sequence length must be divisible by 64")
         shape = (args.batch_size, seq_len, args.num_heads, args.head_dim)
         q = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
         k = torch.randn_like(q)
