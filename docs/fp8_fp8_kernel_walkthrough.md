@@ -21,7 +21,7 @@ Start with one configuration and ignore the other template branches:
 | Layout | HND |
 | Head dimension | 128 |
 | Attention | Non-causal |
-| Q/K quantization | Per-warp E4M3 |
+| Q/K quantization | Per-thread E4M3 |
 | QK computation | E4M3 x E4M3 -> FP32 |
 | PV computation | E4M3 x E4M3 -> FP32 |
 | PV accumulation | FP32 |
@@ -34,7 +34,7 @@ output = sageattn_qk_fp8_pv_fp8_cuda(
     q, k, v,
     tensor_layout="HND",
     is_causal=False,
-    qk_quant_gran="per_warp",
+    qk_quant_gran="per_thread",
     pv_accum_dtype="fp32",
     smooth_k=True,
     smooth_q=False,
@@ -86,9 +86,9 @@ Read the files in this order:
 | Step | File | Important symbol |
 | ---: | --- | --- |
 | 1 | `sageattention/core.py` | `sageattn_qk_fp8_pv_fp8_cuda` |
-| 2 | `sageattention/triton/quant_per_warp_fp8.py` | `per_warp_fp8` |
-| 3 | same file | `_quant_per_group_fp8` |
-| 4 | same file | `query_mean`, `q_mean_k_bias` |
+| 2 | `sageattention/triton/quant_per_warp_fp8.py` | `per_thread_fp8` |
+| 3 | same file | `_quant_query_per_thread_fp8`, `_quant_key_per_thread_fp8` |
+| 4 | same file | `q_mean_k_bias` |
 | 5 | `sageattention/quant.py` | `per_channel_fp8` |
 | 6 | `csrc/fused/fused.cu` | V transpose/mean/scale/quantization |
 | 7 | `sageattention/sm89_compile.py` | four FP8 custom ops |
@@ -109,7 +109,7 @@ Start at `sageattn_qk_fp8_pv_fp8_cuda` in `sageattention/core.py`. It:
 1. validates device, dtype, layout, head dimension, and options;
 2. pads the head dimension to 64 or 128;
 3. optionally computes the K mean;
-4. calls Triton `per_warp_fp8` for Q/K;
+4. calls Triton `per_thread_fp8` for Q/K;
 5. creates `q_mean_k_bias` when smooth-Q is enabled;
 6. calls `per_channel_fp8` for V;
 7. selects one of four CUDA custom ops;
@@ -118,7 +118,7 @@ Start at `sageattn_qk_fp8_pv_fp8_cuda` in `sageattention/core.py`. It:
 
 Current restrictions:
 
-- `qk_quant_gran` must be `"per_warp"`.
+- `qk_quant_gran` must be `"per_thread"` (encoded as `QuantGranularity::kPerThread`, value `3`).
 - `pv_accum_dtype` must be `"fp32"`.
 - Q and K use E4M3, not INT8.
 - `smooth_k=True` is the default.
@@ -126,21 +126,22 @@ Current restrictions:
 
 ## 5. Triton Q/K FP8 quantization
 
-Open `sageattention/triton/quant_per_warp_fp8.py`, then read `per_warp_fp8` and `_quant_per_group_fp8`.
+Open `sageattention/triton/quant_per_warp_fp8.py`, then read `per_thread_fp8`, `_quant_query_per_thread_fp8`, and `_quant_key_per_thread_fp8`. The filename is historical; the current FP8-QK high-level path is per-thread.
 
 ```text
 BLKQ  = 128
 WARPQ = 32
 BLKK  = 64
+WARPK = 64
 ```
 
-Q has one scale per 32-token group inside each 128-token CTA block. K has one scale per 64-token block. For HND:
+Q has eight strided scale groups per 32-row warp block and four warp blocks per 128-row CTA block. K has four strided scale groups per 64-row block. For HND:
 
 ```text
 Q:       [B, Hq, Nq, D]
 K:       [B, Hk, Nk, D]
-q_scale: [B, Hq, ceil(Nq / 128) * 4]
-k_scale: [B, Hk, ceil(Nk / 64)]
+q_scale: [B, Hq, ceil(Nq / 128) * 4 * 8]
+k_scale: [B, Hk, ceil(Nk / 64) * 4]
 ```
 
 Each group conceptually performs:
@@ -377,11 +378,11 @@ source organization: SM89-named shared implementation
 compiled target:     SM120 machine code on an SM120 build
 ```
 
-Compile once after source changes. Smooth flags are selected at runtime and do not require separate builds. The first Triton configuration may JIT-compile and should not be included in steady-state timing.
+Compile once after source changes. Smooth flags are selected at runtime and do not require separate builds. The first high-level FP8 call JIT-compiles the per-thread Q/K quantizers; the first smooth-Q call may additionally compile `q_mean_k_bias`. Q mean itself is computed by `torch.mean`. Exclude these first-use costs from steady-state timing.
 
 ## 18. Recommended reading passes
 
-First, understand tensor flow by reading `core.py`, `per_warp_fp8`, `per_channel_fp8`, and the dispatch table. Record every tensor's shape, dtype, and scale granularity.
+First, understand tensor flow by reading `core.py`, `per_thread_fp8`, `per_channel_fp8`, and the dispatch table. Record every tensor's shape, dtype, and scale granularity.
 
 Second, trace the CUDA base path: launcher, main loop, FP8 QK, masks, `update_mdo`, `compute_fp8_sv`, and normalization.
 
@@ -399,7 +400,7 @@ Finally enable smooth-Q and smooth-V together and confirm both arguments reach t
 
 ```bash
 rg -n "def sageattn_qk_fp8_pv_fp8_cuda" sageattention/core.py
-rg -n "def (per_warp_fp8|query_mean|q_mean_k_bias)" sageattention/triton/quant_per_warp_fp8.py
+rg -n "def (per_thread_fp8|_quant_query_per_thread_fp8|_quant_key_per_thread_fp8|q_mean_k_bias)" sageattention/triton/quant_per_warp_fp8.py
 rg -n "def per_channel_fp8" sageattention/quant.py
 rg -n "qk_fp8_pv_fp8" sageattention/sm89_compile.py csrc/qattn
 rg -n "qk_int_sv_f8_attn_kernel" csrc/qattn/qk_int_sv_f8_cuda_sm89.cuh
@@ -415,12 +416,11 @@ Search by exported symbol and template datatype rather than by filename alone.
 Build instructions, API examples, and benchmark commands are in `docs/qk_fp8_pv_fp8.md`.
 
 ```bash
-# Kernel-focused BF16 vs INT8+FP8 vs FP8-only
-python bench/bench_qk_fp8_pv_fp8.py --seq-len 1024 2048 4096
-
 # End-to-end plain/smooth-Q/smooth-V/smooth-QV comparison
 python bench/bench_qk_fp8_smooth.py --seq-len 1024 --q-offset 3 --v-offset 3
 ```
+
+The kernel-focused `bench/bench_qk_fp8_pv_fp8.py` currently mixes per-thread smooth-Q scales with the low-level per-warp granularity value. Consult the limitation in `docs/qk_fp8_pv_fp8.md` before using it; the end-to-end script above matches the current high-level per-thread API.
 
 Report complementary accuracy metrics:
 

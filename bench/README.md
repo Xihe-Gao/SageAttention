@@ -23,12 +23,17 @@ Example usage:
 # compare BF16, INT8+FP8, and plain/smooth-Q/smooth-V/smooth-QV FP8
 python bench_qk_fp8_pv_fp8.py --seq-len 1024 2048 4096
 
+# current high-level per-thread FP8 path, including preprocessing
+python bench_qk_fp8_smooth.py --seq-len 1024 2048 4096
+
 # on RTX 4090
 python bench_qk_int8_pv_fp8_cuda.py --pv_accum_dtype fp32+fp16 --quant_gran per_warp
 
 # on H100
 python bench_qk_int8_pv_fp8_cuda_sm90.py --pv_accum_dtype fp32+fp32 --quant_gran per_thread
 ```
+
+> `bench_qk_fp8_pv_fp8.py` is a low-level kernel-focused script. Its current smooth-Q and smooth-QV paths create per-thread scales but pass the per-warp granularity value, so those paths can fail scale-shape validation. Use `bench_qk_fp8_smooth.py` for the current high-level per-thread FP8 API until that mismatch is fixed.
 
 ## Benchmarking Results
 We provide the benchmarking results on RTX4090, L20, A100, A800, A6000, RTX3090, H20 and H100 GPUs.
