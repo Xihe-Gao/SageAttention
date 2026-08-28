@@ -70,7 +70,7 @@ def main():
             def run():
                 return sageattn_qk_fp8_pv_fp8_cuda(
                     q, k, v, tensor_layout="HND", is_causal=args.causal,
-                    qk_quant_gran="per_warp", pv_accum_dtype="fp32",
+                    qk_quant_gran="per_thread", pv_accum_dtype="fp32",
                     smooth_q=smooth_q, smooth_k=True, smooth_v=smooth_v,
                 )
 

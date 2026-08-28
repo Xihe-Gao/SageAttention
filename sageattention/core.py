@@ -46,7 +46,7 @@ except:
 
 from .quant import per_block_int8 as per_block_int8_cuda
 from .quant import per_warp_int8 as per_warp_int8_cuda
-from .triton.quant_per_warp_fp8 import per_warp_fp8, q_mean_k_bias
+from .triton.quant_per_warp_fp8 import per_thread_fp8, q_mean_k_bias
 from .quant import sub_mean
 from .quant import per_channel_fp8
 
@@ -147,13 +147,13 @@ def sageattn(
     elif arch == "sm86":
         return sageattn_qk_int8_pv_fp16_triton(q, k, v, tensor_layout=tensor_layout, is_causal=is_causal, sm_scale=sm_scale, return_lse=return_lse)
     elif arch == "sm89":
-        return sageattn_qk_int8_pv_fp8_cuda(q, k, v, tensor_layout=tensor_layout, is_causal=is_causal, sm_scale=sm_scale, return_lse=return_lse, pv_accum_dtype="fp32+fp16")
+        return sageattn_qk_int8_pv_fp8_cuda(q, k, v, tensor_layout=tensor_layout, is_causal=is_causal, qk_quant_gran="per_thread", sm_scale=sm_scale, return_lse=return_lse, pv_accum_dtype="fp32")
     elif arch == "sm90":
         return sageattn_qk_int8_pv_fp8_cuda_sm90(q, k, v, tensor_layout=tensor_layout, is_causal=is_causal, sm_scale=sm_scale, return_lse=return_lse, pv_accum_dtype="fp32+fp32")
     elif arch == "sm120":
-        return sageattn_qk_int8_pv_fp8_cuda(q, k, v, tensor_layout=tensor_layout, is_causal=is_causal, qk_quant_gran="per_warp", sm_scale=sm_scale, return_lse=return_lse, pv_accum_dtype="fp32+fp16") # sm120 has accurate fp32 accumulator for fp8 mma and triton kernel is currently not usable on sm120.
+        return sageattn_qk_int8_pv_fp8_cuda(q, k, v, tensor_layout=tensor_layout, is_causal=is_causal, qk_quant_gran="per_thread", sm_scale=sm_scale, return_lse=return_lse, pv_accum_dtype="fp32")
     elif arch == "sm121":
-        return sageattn_qk_int8_pv_fp8_cuda(q, k, v, tensor_layout=tensor_layout, is_causal=is_causal, qk_quant_gran="per_warp", sm_scale=sm_scale, return_lse=return_lse, pv_accum_dtype="fp32+fp16") # sm121 has accurate fp32 accumulator for fp8 mma and triton kernel is currently not usable on sm121.
+        return sageattn_qk_int8_pv_fp8_cuda(q, k, v, tensor_layout=tensor_layout, is_causal=is_causal, qk_quant_gran="per_thread", sm_scale=sm_scale, return_lse=return_lse, pv_accum_dtype="fp32")
     else:
         raise ValueError(f"Unsupported CUDA architecture: {arch}")
 
@@ -642,7 +642,7 @@ def sageattn_qk_int8_pv_fp8_cuda(
     is_causal: bool = False,
     qk_quant_gran: str = "per_thread",
     sm_scale: Optional[float] = None,
-    pv_accum_dtype: str = "fp32+fp16",
+    pv_accum_dtype: str = "fp32",
     smooth_k: bool = True,
     smooth_v: bool = False,
     return_lse: bool = False,
@@ -1000,7 +1000,7 @@ def sageattn_qk_int8_pv_fp8_cuda_sm90(
 def sageattn_qk_fp8_pv_fp8_cuda(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     tensor_layout: str = "HND", is_causal: bool = False,
-    qk_quant_gran: str = "per_warp", sm_scale: Optional[float] = None,
+    qk_quant_gran: str = "per_thread", sm_scale: Optional[float] = None,
     pv_accum_dtype: str = "fp32", smooth_k: bool = True,
     smooth_q: bool = False,
     smooth_v: bool = False, return_lse: bool = False, **kwargs: Any,
@@ -1014,8 +1014,8 @@ def sageattn_qk_fp8_pv_fp8_cuda(
     assert q.dtype == k.dtype == v.dtype
     if tensor_layout not in ("HND", "NHD"):
         raise ValueError(f"Unknown tensor layout: {tensor_layout}")
-    if qk_quant_gran != "per_warp":
-        raise ValueError("FP8 QK currently supports qk_quant_gran='per_warp' only")
+    if qk_quant_gran != "per_thread":
+        raise ValueError("FP8 QK currently supports qk_quant_gran='per_thread' only")
     if pv_accum_dtype != "fp32":
         raise ValueError("FP8 QK currently supports pv_accum_dtype='fp32' only")
 
@@ -1053,8 +1053,8 @@ def sageattn_qk_fp8_pv_fp8_cuda(
             else:
                 lse_correction = torch.matmul(q, km_q.transpose(2, 3)).squeeze(-1).float()
 
-    q_fp8, q_scale, k_fp8, k_scale, q_mean = per_warp_fp8(
-        q, k, km, BLKQ=128, WARPQ=32, BLKK=64,
+    q_fp8, q_scale, k_fp8, k_scale, q_mean = per_thread_fp8(
+        q, k, km, BLKQ=128, WARPQ=32, BLKK=64, WARPK=64,
         tensor_layout=tensor_layout, smooth_q=smooth_q)
     query_bias = q_mean_k_bias(q_mean, k_fp8, k_scale, tensor_layout) if smooth_q else None
     v_fp8, v_scale, vm = per_channel_fp8(
@@ -1063,19 +1063,19 @@ def sageattn_qk_fp8_pv_fp8_cuda(
     if smooth_q and smooth_v:
         lse = sm89_compile.qk_fp8_pv_fp8_fuse_q_mean_fuse_v_mean(
             q_fp8, k_fp8, v_fp8, output, q_scale, k_scale, v_scale, vm,
-            query_bias, layout, causal, 2, sm_scale, return_lse_i)
+            query_bias, layout, causal, 3, sm_scale, return_lse_i)
     elif smooth_q:
         lse = sm89_compile.qk_fp8_pv_fp8_fuse_q_mean(
             q_fp8, k_fp8, v_fp8, output, q_scale, k_scale, v_scale,
-            query_bias, layout, causal, 2, sm_scale, return_lse_i)
+            query_bias, layout, causal, 3, sm_scale, return_lse_i)
     elif smooth_v:
         lse = sm89_compile.qk_fp8_pv_fp8_fuse_v_mean(
             q_fp8, k_fp8, v_fp8, output, q_scale, k_scale, v_scale, vm,
-            layout, causal, 2, sm_scale, return_lse_i)
+            layout, causal, 3, sm_scale, return_lse_i)
     else:
         lse = sm89_compile.qk_fp8_pv_fp8(
             q_fp8, k_fp8, v_fp8, output, q_scale, k_scale, v_scale,
-            layout, causal, 2, sm_scale, return_lse_i)
+            layout, causal, 3, sm_scale, return_lse_i)
     output = output[..., :head_dim_og]
     if not return_lse:
         return output

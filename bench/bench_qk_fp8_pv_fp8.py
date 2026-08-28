@@ -8,7 +8,7 @@ import torch.nn.functional as F
 
 from sageattention import _qattn_sm89 as qattn
 from sageattention.quant import per_channel_fp8, per_warp_int8
-from sageattention.triton.quant_per_warp_fp8 import per_warp_fp8, q_mean_k_bias
+from sageattention.triton.quant_per_warp_fp8 import per_thread_fp8, q_mean_k_bias
 
 
 def quantize_fp8_per_rows(x: torch.Tensor, rows: int):
@@ -92,7 +92,7 @@ def main():
         )
         q_fp8, q_scale_f = quantize_fp8_per_rows(q, 32)
         k_fp8, k_scale_f = quantize_fp8_per_rows(k, 64)
-        q_fp8_smooth, q_scale_smooth, k_fp8_smooth, k_scale_smooth, q_mean = per_warp_fp8(
+        q_fp8_smooth, q_scale_smooth, k_fp8_smooth, k_scale_smooth, q_mean = per_thread_fp8(
             q, k, tensor_layout="NHD", smooth_q=True,
         )
         query_bias = q_mean_k_bias(q_mean, k_fp8_smooth, k_scale_smooth, "NHD")
